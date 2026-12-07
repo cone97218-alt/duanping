@@ -153,15 +153,33 @@ function makeDPApi({ win }) {
           const res = await mod.checkWorldInfo(chatArg, 100000, true);
           const set = res?.allActivatedEntries;
           const entries = set ? Array.from(set instanceof Map ? set.values() : set) : [];
+          // 排序：角色前 → 角色后 → 其他位置 → @D 深度条目（深度大的在前，D0 排最后）
+          const rank = e => (e.position === 0 ? 0 : e.position === 1 ? 1 : e.position === 4 ? 3 : 2);
           const kept = entries
             .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !excluded(e))
+            .map((e, i) => ({ e, i }))
+            .sort((x, y) => {
+              const rx = rank(x.e), ry = rank(y.e);
+              if (rx !== ry) return rx - ry;
+              if (rx === 3) {
+                const dx = Number(x.e.depth) || 0, dy = Number(y.e.depth) || 0;
+                if (dx !== dy) return dy - dx;
+              }
+              return x.i - y.i;
+            })
+            .map(item => item.e)
             .map(e => (e.comment ? '[' + e.comment + '] ' + e.content.trim() : e.content.trim()));
           if (kept.length) return kept.join('\n\n').slice(0, 8000);
         } catch (_) {}
       }
       if (typeof mod?.getWorldInfoPrompt === 'function') {
         const wi = await mod.getWorldInfoPrompt(chatArg, 100000, true);
-        const text = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        const depthText = Array.isArray(wi?.worldInfoDepth)
+          ? wi.worldInfoDepth.slice().sort((x, y) => (Number(y.depth) || 0) - (Number(x.depth) || 0))
+              .map(d => (Array.isArray(d.entries) ? d.entries.join('\n') : '')).filter(Boolean).join('\n')
+          : '';
+        const base = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        const text = (base + (depthText ? '\n' + depthText : '')).trim();
         if (text) return text.slice(0, 8000);
       }
     } catch (_) {}

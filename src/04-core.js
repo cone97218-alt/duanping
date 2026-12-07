@@ -711,11 +711,12 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
   /** 按设置收集前文：楼层正文，或柏宝书压缩剧情 */
   function collectHistory(ctx, targetIndex) {
-    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
+    // 柏宝书摘要：目标楼之前全部用摘要，不再附带前文正文，楼数设置不生效
     if (settings.historySource === 'baibai' && api.baibaiAvailable()) {
       const text = api.getBaibaiHistory(targetIndex);
       if (text) return { floors: [], text };
     }
+    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
     return { floors: collectHistoryFloors(ctx, targetIndex, settings.contextFloors), text: '' };
   }
 
@@ -781,7 +782,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const historyFloors = hist.floors, historyText = hist.text;
       let worldInfo = '';
       if (settings.includeWorldInfo) {
-        const scanTexts = [...historyFloors.map(h => h.text), targetText];
+        const scanTexts = [...(historyText ? [historyText] : []), ...historyFloors.map(h => h.text), targetText];
         worldInfo = await api.collectActiveWorldInfo(ctx, scanTexts);
       }
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
@@ -895,13 +896,13 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const hist = collectHistory(ctx, idx);
       let worldInfo = '';
       if (useSettings.includeWorldInfo && latest) {
-        worldInfo = await api.collectActiveWorldInfo(ctx, [...hist.floors.map(h => h.text), targetText]);
+        worldInfo = await api.collectActiveWorldInfo(ctx, [...(hist.text ? [hist.text] : []), ...hist.floors.map(h => h.text), targetText]);
       }
       const notes = [];
       notes.push('目标楼：' + (latest ? '第 ' + idx + ' 楼' : '无（示例文本）'));
-      if (!useSettings.contextFloors) notes.push('前文：已关闭');
-      else if (hist.text) notes.push('前文：柏宝书剧情摘要');
+      if (hist.text) notes.push('前文：柏宝书剧情摘要');
       else if (hist.floors.length) notes.push('前文：' + hist.floors.length + ' 楼正文');
+      else if (!useSettings.contextFloors && useSettings.historySource !== 'baibai') notes.push('前文：已关闭');
       else notes.push('前文：无可用内容' + (useSettings.historySource === 'baibai' ? '（柏宝书无摘要）' : '（目标楼之前没有正文）'));
       if (!useSettings.includeWorldInfo) notes.push('世界书：未开启');
       else notes.push(worldInfo ? '世界书：已附带' : '世界书：开启但没有激活条目');

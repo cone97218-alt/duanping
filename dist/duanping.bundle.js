@@ -1,4 +1,4 @@
-/* 段评 v2.0.0 (7869d7f1d464) — Built at 2026-12-07T19:52:25.735Z */
+/* 段评 v2.0.0 (4feaf9592a12) — Built at 2026-12-07T19:59:34.264Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
@@ -7,7 +7,7 @@ const DP_META = Object.freeze({
   VERSION: '2.0.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: '7869d7f1d464',
+  BUILD_HASH: '4feaf9592a12',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -273,15 +273,33 @@ function makeDPApi({ win }) {
           const res = await mod.checkWorldInfo(chatArg, 100000, true);
           const set = res?.allActivatedEntries;
           const entries = set ? Array.from(set instanceof Map ? set.values() : set) : [];
+          // 排序：角色前 → 角色后 → 其他位置 → @D 深度条目（深度大的在前，D0 排最后）
+          const rank = e => (e.position === 0 ? 0 : e.position === 1 ? 1 : e.position === 4 ? 3 : 2);
           const kept = entries
             .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !excluded(e))
+            .map((e, i) => ({ e, i }))
+            .sort((x, y) => {
+              const rx = rank(x.e), ry = rank(y.e);
+              if (rx !== ry) return rx - ry;
+              if (rx === 3) {
+                const dx = Number(x.e.depth) || 0, dy = Number(y.e.depth) || 0;
+                if (dx !== dy) return dy - dx;
+              }
+              return x.i - y.i;
+            })
+            .map(item => item.e)
             .map(e => (e.comment ? '[' + e.comment + '] ' + e.content.trim() : e.content.trim()));
           if (kept.length) return kept.join('\n\n').slice(0, 8000);
         } catch (_) {}
       }
       if (typeof mod?.getWorldInfoPrompt === 'function') {
         const wi = await mod.getWorldInfoPrompt(chatArg, 100000, true);
-        const text = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        const depthText = Array.isArray(wi?.worldInfoDepth)
+          ? wi.worldInfoDepth.slice().sort((x, y) => (Number(y.depth) || 0) - (Number(x.depth) || 0))
+              .map(d => (Array.isArray(d.entries) ? d.entries.join('\n') : '')).filter(Boolean).join('\n')
+          : '';
+        const base = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        const text = (base + (depthText ? '\n' + depthText : '')).trim();
         if (text) return text.slice(0, 8000);
       }
     } catch (_) {}
@@ -1288,11 +1306,12 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
   /** 按设置收集前文：楼层正文，或柏宝书压缩剧情 */
   function collectHistory(ctx, targetIndex) {
-    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
+    // 柏宝书摘要：目标楼之前全部用摘要，不再附带前文正文，楼数设置不生效
     if (settings.historySource === 'baibai' && api.baibaiAvailable()) {
       const text = api.getBaibaiHistory(targetIndex);
       if (text) return { floors: [], text };
     }
+    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
     return { floors: collectHistoryFloors(ctx, targetIndex, settings.contextFloors), text: '' };
   }
 
@@ -1358,7 +1377,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const historyFloors = hist.floors, historyText = hist.text;
       let worldInfo = '';
       if (settings.includeWorldInfo) {
-        const scanTexts = [...historyFloors.map(h => h.text), targetText];
+        const scanTexts = [...(historyText ? [historyText] : []), ...historyFloors.map(h => h.text), targetText];
         worldInfo = await api.collectActiveWorldInfo(ctx, scanTexts);
       }
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
@@ -1472,13 +1491,13 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const hist = collectHistory(ctx, idx);
       let worldInfo = '';
       if (useSettings.includeWorldInfo && latest) {
-        worldInfo = await api.collectActiveWorldInfo(ctx, [...hist.floors.map(h => h.text), targetText]);
+        worldInfo = await api.collectActiveWorldInfo(ctx, [...(hist.text ? [hist.text] : []), ...hist.floors.map(h => h.text), targetText]);
       }
       const notes = [];
       notes.push('目标楼：' + (latest ? '第 ' + idx + ' 楼' : '无（示例文本）'));
-      if (!useSettings.contextFloors) notes.push('前文：已关闭');
-      else if (hist.text) notes.push('前文：柏宝书剧情摘要');
+      if (hist.text) notes.push('前文：柏宝书剧情摘要');
       else if (hist.floors.length) notes.push('前文：' + hist.floors.length + ' 楼正文');
+      else if (!useSettings.contextFloors && useSettings.historySource !== 'baibai') notes.push('前文：已关闭');
       else notes.push('前文：无可用内容' + (useSettings.historySource === 'baibai' ? '（柏宝书无摘要）' : '（目标楼之前没有正文）'));
       if (!useSettings.includeWorldInfo) notes.push('世界书：未开启');
       else notes.push(worldInfo ? '世界书：已附带' : '世界书：开启但没有激活条目');
@@ -3301,20 +3320,23 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     // 本次输入
     const gi = group(scroll, 'input', '本次输入', true, '前文 ' + prefs.contextFloors + ' 楼');
     const ctxInput = node('input'); ctxInput.type = 'number'; ctxInput.min = '0'; ctxInput.max = '10'; ctxInput.step = '1'; ctxInput.inputMode = 'numeric'; ctxInput.value = String(prefs.contextFloors);
-    ctxInput.addEventListener('input', () => gi.setHint('前文 ' + ctxInput.value + ' 楼'));
+    ctxInput.addEventListener('input', () => { if (srcSelect.value !== 'baibai') gi.setHint('前文 ' + ctxInput.value + ' 楼'); });
     const bbOk = Boolean(controller?.baibaiAvailable?.());
     const srcSelect = node('select');
     for (const [v, t] of [['floors', '楼层正文'], ['baibai', bbOk ? '柏宝书摘要' : '柏宝书摘要 未检测到']]) {
       const o = node('option', '', t); o.value = v; srcSelect.append(o);
     }
     srcSelect.value = prefs.historySource === 'baibai' ? 'baibai' : 'floors';
+    const syncSrc = () => { const bb = srcSelect.value === 'baibai'; ctxInput.disabled = bb; gi.setHint(bb ? '柏宝书摘要' : '前文 ' + ctxInput.value + ' 楼'); };
+    srcSelect.addEventListener('change', syncSrc);
     const wiInput = node('input'); wiInput.type = 'checkbox'; wiInput.checked = prefs.includeWorldInfo === true;
     const bbStripInput = node('input'); bbStripInput.type = 'checkbox'; bbStripInput.checked = prefs.reuseBaibaiStripTags !== false;
     const stripInput = node('input'); stripInput.type = 'text'; stripInput.placeholder = 'status, snow'; stripInput.value = prefs.customStripTags || '';
     gi.body.append(
-      settingRow('前文楼数', ctxInput), settingRow('前文来源', srcSelect), settingRow('附带世界书', wiInput),
+      settingRow('前文来源', srcSelect), settingRow('前文楼数', ctxInput), settingRow('附带世界书', wiInput),
       settingRow('柏宝书清洗', bbStripInput), settingRow('额外清洗', stripInput),
-      node('p', 'rdpc-help', '前文楼数为 0 则不发前文；柏宝书摘要用其压缩剧情，无摘要时自动退回楼层正文。世界书沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
+      node('p', 'rdpc-help', '选柏宝书摘要时，目标楼之前全部发摘要，只带目标楼正文，楼数不生效；无摘要时退回楼层正文。世界书条目按角色前、角色后、@D 深度排列，D0 在最后，并沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
+    syncSrc();
 
     // 文本
     const gj = group(scroll, 'jb', '破限指令', false);

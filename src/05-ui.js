@@ -1163,20 +1163,23 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     // 本次输入
     const gi = group(scroll, 'input', '本次输入', true, '前文 ' + prefs.contextFloors + ' 楼');
     const ctxInput = node('input'); ctxInput.type = 'number'; ctxInput.min = '0'; ctxInput.max = '10'; ctxInput.step = '1'; ctxInput.inputMode = 'numeric'; ctxInput.value = String(prefs.contextFloors);
-    ctxInput.addEventListener('input', () => gi.setHint('前文 ' + ctxInput.value + ' 楼'));
+    ctxInput.addEventListener('input', () => { if (srcSelect.value !== 'baibai') gi.setHint('前文 ' + ctxInput.value + ' 楼'); });
     const bbOk = Boolean(controller?.baibaiAvailable?.());
     const srcSelect = node('select');
     for (const [v, t] of [['floors', '楼层正文'], ['baibai', bbOk ? '柏宝书摘要' : '柏宝书摘要 未检测到']]) {
       const o = node('option', '', t); o.value = v; srcSelect.append(o);
     }
     srcSelect.value = prefs.historySource === 'baibai' ? 'baibai' : 'floors';
+    const syncSrc = () => { const bb = srcSelect.value === 'baibai'; ctxInput.disabled = bb; gi.setHint(bb ? '柏宝书摘要' : '前文 ' + ctxInput.value + ' 楼'); };
+    srcSelect.addEventListener('change', syncSrc);
     const wiInput = node('input'); wiInput.type = 'checkbox'; wiInput.checked = prefs.includeWorldInfo === true;
     const bbStripInput = node('input'); bbStripInput.type = 'checkbox'; bbStripInput.checked = prefs.reuseBaibaiStripTags !== false;
     const stripInput = node('input'); stripInput.type = 'text'; stripInput.placeholder = 'status, snow'; stripInput.value = prefs.customStripTags || '';
     gi.body.append(
-      settingRow('前文楼数', ctxInput), settingRow('前文来源', srcSelect), settingRow('附带世界书', wiInput),
+      settingRow('前文来源', srcSelect), settingRow('前文楼数', ctxInput), settingRow('附带世界书', wiInput),
       settingRow('柏宝书清洗', bbStripInput), settingRow('额外清洗', stripInput),
-      node('p', 'rdpc-help', '前文楼数为 0 则不发前文；柏宝书摘要用其压缩剧情，无摘要时自动退回楼层正文。世界书沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
+      node('p', 'rdpc-help', '选柏宝书摘要时，目标楼之前全部发摘要，只带目标楼正文，楼数不生效；无摘要时退回楼层正文。世界书条目按角色前、角色后、@D 深度排列，D0 在最后，并沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
+    syncSrc();
 
     // 文本
     const gj = group(scroll, 'jb', '破限指令', false);
