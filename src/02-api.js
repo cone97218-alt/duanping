@@ -1,0 +1,352 @@
+/* 02-api.js — 柏宝书/柏宝绘渠道复用、ST 服务端代理请求、世界书与正文清洗 */
+function makeDPApi({ win }) {
+  const GENERATE_URL = '/api/backends/chat-completions/generate';
+  const STATUS_URL = '/api/backends/chat-completions/status';
+
+  function getContextSafe() {
+    const api = win.SillyTavern;
+    if (!api || typeof api.getContext !== 'function') return null;
+    try { return api.getContext(); } catch (_) { return null; }
+  }
+
+  function normalizeBaseUrl(url) {
+    let u = String(url || '').trim().replace(/\/+$/, '');
+    if (!u) return '';
+    if (!/\/v\d+$/.test(u) && !/\/chat\/completions$/.test(u)) u += '/v1';
+    return u.replace(/\/chat\/completions$/, '');
+  }
+
+  function labelForExtensionKey(key) {
+    const lower = String(key || '').toLowerCase();
+    if (lower === 'baibai_book') return '柏宝书';
+    if (lower.includes('draw') || lower.includes('paint') || lower.includes('hui') || lower.includes('art')) return '柏宝绘';
+    if (lower.includes('baibai')) return '柏宝系列';
+    return key;
+  }
+
+  /**
+   * 自动发现柏宝书 / 柏宝绘已保存的副 API 渠道
+   * 主来源：ctx.extensionSettings['baibai_book'].channels
+   * 兼容扫描所有含 channels 数组的 baibai* 扩展设置
+   */
+  function discoverChannels(ctx = getContextSafe()) {
+    const ext = ctx?.extensionSettings;
+    if (!ext || typeof ext !== 'object') return [];
+    const results = [];
+    const seen = new Set();
+
+    const keys = Object.keys(ext).sort((a, b) => {
+      if (a === 'baibai_book') return -1;
+      if (b === 'baibai_book') return 1;
+      return a.localeCompare(b);
+    });
+
+    for (const key of keys) {
+      if (!/baibai/i.test(key)) continue;
+      const bucket = ext[key];
+      const list = Array.isArray(bucket?.channels) ? bucket.channels : [];
+      const sourceLabel = labelForExtensionKey(key);
+      for (const ch of list) {
+        if (!ch || typeof ch !== 'object' || !ch.url || !ch.model) continue;
+        const compositeKey = `${key}:${ch.id || `${ch.url}|${ch.model}`}`;
+        if (seen.has(compositeKey)) continue;
+        seen.add(compositeKey);
+        results.push({
+          key: compositeKey,
+          id: String(ch.id || compositeKey),
+          sourceKey: key,
+          sourceLabel,
+          name: String(ch.name || ch.model || '未命名渠道').trim(),
+          url: String(ch.url || '').trim(),
+          apiKey: String(ch.key || '').trim(),
+          model: String(ch.model || '').trim(),
+          temperature: Number.isFinite(Number(ch.temperature)) ? Number(ch.temperature) : 1.0,
+          maxTokens: Number.isFinite(Number(ch.maxTokens)) ? Number(ch.maxTokens) : 4096,
+          stream: Boolean(ch.stream),
+          prefill: ch.prefill !== false,
+          excludeParams: Array.isArray(ch.excludeParams) ? ch.excludeParams.map(String).filter(Boolean) : [],
+        });
+      }
+    }
+    return results;
+  }
+
+  /** 读取柏宝书的共享配置（破限词、自定义清洗标签、世界书排除规则） */
+  function readBaibaiShared(ctx = getContextSafe()) {
+    const bb = ctx?.extensionSettings?.baibai_book || {};
+    return {
+      jailbreak: typeof bb?.prompts?.jailbreak === 'string' ? bb.prompts.jailbreak.trim() : '',
+      customStripTags: Array.isArray(bb?.customStripTags) ? bb.customStripTags.filter(x => typeof x === 'string' && x.trim()) : [],
+      excludedWorldNames: Array.isArray(bb?.excludedWorldNames) ? bb.excludedWorldNames.filter(x => typeof x === 'string' && x.trim()) : [],
+      excludedWorldInfoPatterns: Array.isArray(bb?.excludedWorldInfoPatterns) ? bb.excludedWorldInfoPatterns.filter(x => typeof x === 'string' && x.trim()) : [],
+    };
+  }
+
+  function sanitizeTagName(raw) {
+    return String(raw || '')
+      .trim()
+      .replace(/^<\/?/, '')
+      .replace(/>$/, '')
+      .trim()
+      .replace(/[<>/\\\s.*+?^${}()|[\]]/g, '');
+  }
+
+  /** 清洗正文中的思考块、段评残留块以及自定义清洗标签 */
+  function cleanStoryText(rawText, settings, ctx = getContextSafe()) {
+    let text = typeof rawText === 'string' ? rawText : '';
+    if (!text) return '';
+    // 清除段评同次数据块
+    text = text.replace(/(?:<!--[\t \r\n]*)?<rdpc-data\b[\s\S]*?<\/rdpc-data\s*>(?:[\t \r\n]*-->)?/gi, '');
+    // 清除常见思考标签
+    const baseTags = ['think', 'thinking', 'thought', 'thoughts', 'reasoning', 'analysis'];
+    const extraTags = [];
+    if (settings?.reuseBaibaiStripTags !== false) {
+      extraTags.push(...readBaibaiShared(ctx).customStripTags);
+    }
+    if (typeof settings?.customStripTags === 'string' && settings.customStripTags.trim()) {
+      extraTags.push(...settings.customStripTags.split(/[,，\n\s]+/));
+    }
+    const allTags = Array.from(new Set([...baseTags, ...extraTags.map(sanitizeTagName).filter(Boolean)]));
+    for (const tag of allTags) {
+      try {
+        const re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}\\s*>`, 'gi');
+        text = text.replace(re, '');
+      } catch (_) {}
+    }
+    return text.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  /** 按需收集当前激活的世界书条目（自动复用柏宝书的排除规则） */
+  async function collectActiveWorldInfo(ctx, scanTexts) {
+    if (!ctx) return '';
+    try {
+      const shared = readBaibaiShared(ctx);
+      const excludedBooks = new Set(shared.excludedWorldNames.map(s => s.toLowerCase()));
+      const compiledPatterns = shared.excludedWorldInfoPatterns.map(pat => {
+        try { return new RegExp(pat, 'i'); }
+        catch (_) { return pat.toLowerCase(); }
+      });
+
+      const isExcludedEntry = (entry) => {
+        const book = String(entry?.world || entry?.book || '').toLowerCase();
+        if (book && excludedBooks.has(book)) return true;
+        const comment = String(entry?.comment || entry?.name || '');
+        if (!comment) return false;
+        return compiledPatterns.some(rule => rule instanceof RegExp ? rule.test(comment) : comment.toLowerCase().includes(rule));
+      };
+
+      // 优先使用 ST 提供的 worldInfo 接口
+      let entries = [];
+      if (typeof ctx.getWorldInfoPrompt === 'function') {
+        const wi = await ctx.getWorldInfoPrompt(scanTexts, 4096, true);
+        if (typeof wi === 'string' && wi.trim()) return wi.trim().slice(0, 6000);
+        if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
+      }
+      if (!entries.length && typeof win.Function === 'function') {
+        try {
+          const mod = await win.Function('p', 'return import(new URL(p, location.href).href)')('/scripts/world-info.js');
+          if (typeof mod?.getWorldInfoPrompt === 'function') {
+            const wi = await mod.getWorldInfoPrompt(scanTexts, 4096, true);
+            if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
+            else if (typeof wi?.worldInfoString === 'string' && wi.worldInfoString.trim()) {
+              return wi.worldInfoString.trim().slice(0, 6000);
+            }
+          }
+        } catch (_) {}
+      }
+
+      const kept = entries
+        .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !isExcludedEntry(e))
+        .map(e => (e.comment ? `[${e.comment}] ${e.content.trim()}` : e.content.trim()));
+      return kept.join('\n\n').slice(0, 6000);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function extractContent(data) {
+    return String(
+      data?.choices?.[0]?.message?.content ??
+      data?.choices?.[0]?.text ??
+      data?.content ??
+      ''
+    ).trim();
+  }
+
+  async function readSseContent(resp) {
+    const reader = resp.body?.getReader?.();
+    if (!reader) {
+      const data = await resp.json().catch(() => null);
+      return data ? extractContent(data) : '';
+    }
+    const decoder = new TextDecoder();
+    let buf = '';
+    let out = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t || !t.startsWith('data:')) continue;
+        const payload = t.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        try {
+          const json = JSON.parse(payload);
+          if (json?.error) throw new Error(json.error.message || '接口返回错误');
+          const delta = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
+          if (typeof delta === 'string') out += delta;
+        } catch (err) {
+          if (err && err.message && err.message !== 'Unexpected end of JSON input' && !/JSON/i.test(err.message)) {
+            throw err;
+          }
+        }
+      }
+    }
+    return out.trim();
+  }
+
+  /** 解析当前应使用的渠道配置 */
+  function resolveActiveChannel(settings, ctx = getContextSafe()) {
+    const key = String(settings?.channelKey || '');
+    if (key === '__main__') {
+      return { kind: 'main', name: '跟随主接口', prefill: false };
+    }
+    if (key === '__custom__') {
+      const c = settings?.customApi || {};
+      return {
+        kind: 'proxy',
+        name: c.model ? `自定义 · ${c.model}` : '自定义接口',
+        url: String(c.url || '').trim(),
+        apiKey: String(c.key || '').trim(),
+        model: String(c.model || '').trim(),
+        temperature: settings.overrideTemp != null ? settings.overrideTemp : (Number(c.temperature) || 1.0),
+        maxTokens: settings.overrideMaxTokens != null ? settings.overrideMaxTokens : (Number(c.maxTokens) || 4096),
+        stream: Boolean(c.stream),
+        prefill: c.prefill !== false,
+        excludeParams: [],
+      };
+    }
+    const channels = discoverChannels(ctx);
+    const found = channels.find(ch => ch.key === key) || channels[0] || null;
+    if (found) {
+      return {
+        kind: 'proxy',
+        ...found,
+        temperature: settings.overrideTemp != null ? settings.overrideTemp : found.temperature,
+        maxTokens: settings.overrideMaxTokens != null ? settings.overrideMaxTokens : found.maxTokens,
+      };
+    }
+    return null;
+  }
+
+  /** 发起补全请求（走 ST 服务端代理或 generateRaw） */
+  async function requestCompletion(channel, messages, { signal } = {}) {
+    const ctx = getContextSafe();
+    if (!ctx) throw new Error('SillyTavern 上下文不可用');
+    if (!channel) throw new Error('未选择可用接口，请先在接口页配置或同步柏宝书渠道');
+
+    if (channel.kind === 'main') {
+      if (typeof ctx.generateRaw !== 'function') throw new Error('当前酒馆版本不支持跟随主接口');
+      const content = String((await ctx.generateRaw({ prompt: messages, responseLength: 8192 })) || '').trim();
+      if (!content) throw new Error('主接口返回空内容');
+      return content;
+    }
+
+    if (!channel.url || !channel.model) {
+      throw new Error('接口地址或模型未填写完整');
+    }
+
+    const outMessages = channel.prefill === false && messages[messages.length - 1]?.role === 'assistant'
+      ? messages.slice(0, -1)
+      : messages;
+
+    const body = {
+      chat_completion_source: 'openai',
+      reverse_proxy: normalizeBaseUrl(channel.url),
+      proxy_password: channel.apiKey || '',
+      model: channel.model,
+      messages: outMessages,
+      temperature: Number.isFinite(Number(channel.temperature)) ? Number(channel.temperature) : 1.0,
+      max_tokens: Number.isFinite(Number(channel.maxTokens)) ? Number(channel.maxTokens) : 4096,
+      stream: Boolean(channel.stream),
+      presence_penalty: 0,
+      frequency_penalty: 0,
+    };
+
+    for (const p of channel.excludeParams || []) {
+      const k = String(p || '').trim();
+      if (k) delete body[k];
+    }
+
+    const fetchOpts = {
+      method: 'POST',
+      headers: typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    };
+    if (signal) fetchOpts.signal = signal;
+
+    const resp = await win.fetch(GENERATE_URL, fetchOpts);
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`接口请求失败 ${resp.status}：${errText.slice(0, 240)}`);
+    }
+
+    if (body.stream) {
+      const text = await readSseContent(resp);
+      if (!text) throw new Error('流式接口返回空内容');
+      return text;
+    }
+
+    const data = await resp.json().catch(() => null);
+    if (data?.error) throw new Error(data.error.message || '接口返回错误');
+    const content = extractContent(data);
+    if (!content) throw new Error('接口返回空内容');
+    return content;
+  }
+
+  async function testChannel(channel) {
+    try {
+      const reply = await requestCompletion(channel, [{ role: 'user', content: '请只回复 ok 两个字母。' }]);
+      return { ok: true, message: '连通正常：' + reply.slice(0, 40) };
+    } catch (err) {
+      return { ok: false, message: err?.message || String(err) };
+    }
+  }
+
+  async function fetchModels(url, apiKey) {
+    const ctx = getContextSafe();
+    if (!ctx) throw new Error('SillyTavern 上下文不可用');
+    if (!url) throw new Error('请先填写接口地址');
+    const resp = await win.fetch(STATUS_URL, {
+      method: 'POST',
+      headers: typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_completion_source: 'openai',
+        reverse_proxy: normalizeBaseUrl(url),
+        proxy_password: apiKey || '',
+      }),
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '');
+      throw new Error(`拉取模型失败 ${resp.status}：${text.slice(0, 160)}`);
+    }
+    const data = await resp.json().catch(() => null);
+    const list = data?.data ?? data?.models ?? [];
+    if (!Array.isArray(list)) return [];
+    return list.map(m => (typeof m === 'string' ? m : m?.id)).filter(Boolean).sort();
+  }
+
+  return {
+    discoverChannels,
+    readBaibaiShared,
+    cleanStoryText,
+    collectActiveWorldInfo,
+    resolveActiveChannel,
+    requestCompletion,
+    testChannel,
+    fetchModels,
+  };
+}
