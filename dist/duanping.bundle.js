@@ -1,4 +1,4 @@
-/* 段评 v2.0.0 (6418964ac70d) — Built at 2026-12-07T19:31:07.273Z */
+/* 段评 v2.0.0 (7869d7f1d464) — Built at 2026-12-07T19:52:25.735Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
@@ -7,7 +7,7 @@ const DP_META = Object.freeze({
   VERSION: '2.0.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: '6418964ac70d',
+  BUILD_HASH: '7869d7f1d464',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -100,7 +100,7 @@ const DP_DEFAULTS = Object.freeze({
   }),
   contextFloors: 2,
   includeWorldInfo: false,
-  reuseBaibaiJailbreak: true,
+  historySource: 'floors',
   reuseBaibaiStripTags: true,
   customStripTags: '',
   activePresetId: 'builtin-jinjiang',
@@ -195,7 +195,6 @@ function makeDPApi({ win }) {
   function readBaibaiShared(ctx = getContextSafe()) {
     const bb = ctx?.extensionSettings?.baibai_book || {};
     return {
-      jailbreak: typeof bb?.prompts?.jailbreak === 'string' ? bb.prompts.jailbreak.trim() : '',
       customStripTags: Array.isArray(bb?.customStripTags) ? bb.customStripTags.filter(x => typeof x === 'string' && x.trim()) : [],
       excludedWorldNames: Array.isArray(bb?.excludedWorldNames) ? bb.excludedWorldNames.filter(x => typeof x === 'string' && x.trim()) : [],
       excludedWorldInfoPatterns: Array.isArray(bb?.excludedWorldInfoPatterns) ? bb.excludedWorldInfoPatterns.filter(x => typeof x === 'string' && x.trim()) : [],
@@ -236,52 +235,57 @@ function makeDPApi({ win }) {
     return text.replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  /** 柏宝书公开接口：历史剧情压缩文本（楼层之前） */
+  function baibaiAvailable() {
+    return typeof win.STBaiBaiBook?.getHistory === 'function';
+  }
+  function getBaibaiHistory(beforeIndex) {
+    try {
+      const bb = win.STBaiBaiBook;
+      if (!bb || typeof bb.getHistory !== 'function') return '';
+      const h = bb.getHistory({ before: Math.max(0, Number(beforeIndex) || 0) });
+      return String(h?.relativeText || h?.text || '').trim();
+    } catch (_) { return ''; }
+  }
+
   /** 按需收集当前激活的世界书条目（自动复用柏宝书的排除规则） */
   async function collectActiveWorldInfo(ctx, scanTexts) {
     if (!ctx) return '';
     try {
       const shared = readBaibaiShared(ctx);
       const excludedBooks = new Set(shared.excludedWorldNames.map(s => s.toLowerCase()));
-      const compiledPatterns = shared.excludedWorldInfoPatterns.map(pat => {
-        try { return new RegExp(pat, 'i'); }
-        catch (_) { return pat.toLowerCase(); }
+      const compiled = shared.excludedWorldInfoPatterns.map(pat => {
+        try { return new RegExp(pat, 'i'); } catch (_) { return pat.toLowerCase(); }
       });
-
-      const isExcludedEntry = (entry) => {
+      const excluded = entry => {
         const book = String(entry?.world || entry?.book || '').toLowerCase();
         if (book && excludedBooks.has(book)) return true;
         const comment = String(entry?.comment || entry?.name || '');
         if (!comment) return false;
-        return compiledPatterns.some(rule => rule instanceof RegExp ? rule.test(comment) : comment.toLowerCase().includes(rule));
+        return compiled.some(rule => rule instanceof RegExp ? rule.test(comment) : comment.toLowerCase().includes(rule));
       };
+      // ST 的扫描文本按「最新在前」排列
+      const chatArg = scanTexts.slice().reverse();
+      const mod = await win.Function('p', 'return import(new URL(p, location.href).href)')('/scripts/world-info.js');
 
-      // 优先使用 ST 提供的 worldInfo 接口
-      let entries = [];
-      if (typeof ctx.getWorldInfoPrompt === 'function') {
-        const wi = await ctx.getWorldInfoPrompt(scanTexts, 4096, true);
-        if (typeof wi === 'string' && wi.trim()) return wi.trim().slice(0, 6000);
-        if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
-      }
-      if (!entries.length && typeof win.Function === 'function') {
+      if (typeof mod?.checkWorldInfo === 'function') {
         try {
-          const mod = await win.Function('p', 'return import(new URL(p, location.href).href)')('/scripts/world-info.js');
-          if (typeof mod?.getWorldInfoPrompt === 'function') {
-            const wi = await mod.getWorldInfoPrompt(scanTexts, 4096, true);
-            if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
-            else if (typeof wi?.worldInfoString === 'string' && wi.worldInfoString.trim()) {
-              return wi.worldInfoString.trim().slice(0, 6000);
-            }
-          }
+          const res = await mod.checkWorldInfo(chatArg, 100000, true);
+          const set = res?.allActivatedEntries;
+          const entries = set ? Array.from(set instanceof Map ? set.values() : set) : [];
+          const kept = entries
+            .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !excluded(e))
+            .map(e => (e.comment ? '[' + e.comment + '] ' + e.content.trim() : e.content.trim()));
+          if (kept.length) return kept.join('\n\n').slice(0, 8000);
         } catch (_) {}
       }
-
-      const kept = entries
-        .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !isExcludedEntry(e))
-        .map(e => (e.comment ? `[${e.comment}] ${e.content.trim()}` : e.content.trim()));
-      return kept.join('\n\n').slice(0, 6000);
-    } catch (_) {
-      return '';
-    }
+      if (typeof mod?.getWorldInfoPrompt === 'function') {
+        const wi = await mod.getWorldInfoPrompt(chatArg, 100000, true);
+        const text = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        if (text) return text.slice(0, 8000);
+      }
+    } catch (_) {}
+    return '';
   }
 
   function extractContent(data) {
@@ -464,6 +468,8 @@ function makeDPApi({ win }) {
     readBaibaiShared,
     cleanStoryText,
     collectActiveWorldInfo,
+    baibaiAvailable,
+    getBaibaiHistory,
     resolveActiveChannel,
     requestCompletion,
     testChannel,
@@ -498,12 +504,14 @@ function makeDPPrompts({ api }) {
   }
 
   /** 构造本次输入（世界书 -> 前文 -> 本楼目标正文） */
-  function buildInputContent({ worldInfo, historyFloors, targetText }) {
+  function buildInputContent({ worldInfo, historyFloors, historyText, targetText }) {
     const sections = [];
     if (worldInfo && worldInfo.trim()) {
       sections.push('【世界背景参考（仅供理解专有名词，不可剧透未公开设定，严禁在此处选点）】\n' + worldInfo.trim());
     }
-    if (Array.isArray(historyFloors) && historyFloors.length) {
+    if (historyText && historyText.trim()) {
+      sections.push('【前文剧情摘要（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】\n' + historyText.trim());
+    } else if (Array.isArray(historyFloors) && historyFloors.length) {
       const formatted = historyFloors
         .map(item => `--- 前文 第 ${item.floor} 楼（${item.speaker || '角色'}）---\n${item.text}`)
         .join('\n\n');
@@ -517,21 +525,18 @@ function makeDPPrompts({ api }) {
    * 按 settings.promptBlocks 顺序组装发给独立 API 的 messages 数组
    * 返回 { messages, prefillText }
    */
-  function buildApiMessages(settings, { worldInfo = '', historyFloors = [], targetText = '' }, ctx = null) {
+  function buildApiMessages(settings, { worldInfo = '', historyFloors = [], historyText = '', targetText = '' }, ctx = null) {
     const preset = getActivePreset(settings);
     const blocks = Array.isArray(settings?.promptBlocks) && settings.promptBlocks.length
       ? settings.promptBlocks
       : DP_DEFAULT_PROMPT_BLOCKS;
 
-    const shared = api.readBaibaiShared(ctx);
-    const jailbreakText = (preset?.jailbreak && preset.jailbreak.trim())
-      ? preset.jailbreak.trim()
-      : (settings?.reuseBaibaiJailbreak !== false ? shared.jailbreak : '');
+    const jailbreakText = String(preset?.jailbreak || '').trim();
     const coreText = interpolate(
       (preset?.apiPrompt && preset.apiPrompt.trim()) ? preset.apiPrompt : DP_DEFAULT_API_PROMPT,
       settings
     );
-    const inputText = buildInputContent({ worldInfo, historyFloors, targetText });
+    const inputText = buildInputContent({ worldInfo, historyFloors, historyText, targetText });
     const prefillText = String(preset?.prefill || '').trim();
 
     const messages = [];
@@ -787,7 +792,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       },
       contextFloors: settingNumber(saved.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: saved.includeWorldInfo === true,
-      reuseBaibaiJailbreak: saved.reuseBaibaiJailbreak !== false,
+      historySource: saved.historySource === 'baibai' ? 'baibai' : 'floors',
       reuseBaibaiStripTags: saved.reuseBaibaiStripTags !== false,
       customStripTags: typeof saved.customStripTags === 'string' ? saved.customStripTags : '',
       activePresetId,
@@ -1281,6 +1286,16 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     return list.reverse();
   }
 
+  /** 按设置收集前文：楼层正文，或柏宝书压缩剧情 */
+  function collectHistory(ctx, targetIndex) {
+    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
+    if (settings.historySource === 'baibai' && api.baibaiAvailable()) {
+      const text = api.getBaibaiHistory(targetIndex);
+      if (text) return { floors: [], text };
+    }
+    return { floors: collectHistoryFloors(ctx, targetIndex, settings.contextFloors), text: '' };
+  }
+
   /** 独立 API 为指定楼层生成段评 */
   async function generateForFloor(index, { force = false, quiet = false } = {}) {
     if (!live) return null;
@@ -1339,7 +1354,8 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     state('正在为第 ' + numeric + ' 楼生成段评');
 
     try {
-      const historyFloors = collectHistoryFloors(ctx, numeric, settings.contextFloors);
+      const hist = collectHistory(ctx, numeric);
+      const historyFloors = hist.floors, historyText = hist.text;
       let worldInfo = '';
       if (settings.includeWorldInfo) {
         const scanTexts = [...historyFloors.map(h => h.text), targetText];
@@ -1347,7 +1363,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       }
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
 
-      const { messages, prefillText } = prompts.buildApiMessages(settings, { worldInfo, historyFloors, targetText }, ctx);
+      const { messages, prefillText } = prompts.buildApiMessages(settings, { worldInfo, historyFloors, historyText, targetText }, ctx);
       let rawOutput = await api.requestCompletion(channel, messages, { signal: controller.signal });
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
 
@@ -1444,29 +1460,36 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   async function previewPromptMessages(draftSettings = null) {
     const ctx = context();
     const useSettings = draftSettings || settingsFor(ctx);
-    const entries = messagesFor(ctx);
-    const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
-    const targetText = latest
-      ? api.cleanStoryText(latest.raw, useSettings, ctx)
-      : '“你以为我真的在意吗？”他把茶杯重重搁在桌上，指尖却微微发白。';
-    const historyFloors = latest ? collectHistoryFloors(ctx, latest.index, useSettings.contextFloors) : [];
-    let worldInfo = '';
-    if (useSettings.includeWorldInfo && latest) {
-      worldInfo = await api.collectActiveWorldInfo(ctx, [...historyFloors.map(h => h.text), targetText]);
+    const saved = settings;
+    settings = useSettings;
+    try {
+      const entries = messagesFor(ctx);
+      const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
+      const targetText = latest
+        ? api.cleanStoryText(latest.raw, useSettings, ctx)
+        : '“你以为我真的在意吗？”他把茶杯重重搁在桌上，指尖却微微发白。';
+      const idx = latest ? latest.index : 0;
+      const hist = collectHistory(ctx, idx);
+      let worldInfo = '';
+      if (useSettings.includeWorldInfo && latest) {
+        worldInfo = await api.collectActiveWorldInfo(ctx, [...hist.floors.map(h => h.text), targetText]);
+      }
+      const notes = [];
+      notes.push('目标楼：' + (latest ? '第 ' + idx + ' 楼' : '无（示例文本）'));
+      if (!useSettings.contextFloors) notes.push('前文：已关闭');
+      else if (hist.text) notes.push('前文：柏宝书剧情摘要');
+      else if (hist.floors.length) notes.push('前文：' + hist.floors.length + ' 楼正文');
+      else notes.push('前文：无可用内容' + (useSettings.historySource === 'baibai' ? '（柏宝书无摘要）' : '（目标楼之前没有正文）'));
+      if (!useSettings.includeWorldInfo) notes.push('世界书：未开启');
+      else notes.push(worldInfo ? '世界书：已附带' : '世界书：开启但没有激活条目');
+      if (useSettings.mode === 'same') {
+        return { mode: 'same', samePrompt: prompts.buildSameResponsePrompt(useSettings), messages: [], notes };
+      }
+      const built = prompts.buildApiMessages(useSettings, { worldInfo, historyFloors: hist.floors, historyText: hist.text, targetText }, ctx);
+      return { mode: useSettings.mode, floor: latest ? latest.index : null, notes, ...built };
+    } finally {
+      settings = saved;
     }
-    if (useSettings.mode === 'same') {
-      return {
-        mode: 'same',
-        samePrompt: prompts.buildSameResponsePrompt(useSettings),
-        messages: [],
-      };
-    }
-    const built = prompts.buildApiMessages(useSettings, { worldInfo, historyFloors, targetText }, ctx);
-    return {
-      mode: useSettings.mode,
-      floor: latest ? latest.index : null,
-      ...built,
-    };
   }
 
   function messageRoot(index) {
@@ -2019,7 +2042,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     }
     if (has('contextFloors')) next.contextFloors = settingNumber(input.contextFloors, 0, 10, base.contextFloors);
     if (has('includeWorldInfo') && typeof input.includeWorldInfo === 'boolean') next.includeWorldInfo = input.includeWorldInfo;
-    if (has('reuseBaibaiJailbreak') && typeof input.reuseBaibaiJailbreak === 'boolean') next.reuseBaibaiJailbreak = input.reuseBaibaiJailbreak;
+    if (has('historySource')) next.historySource = input.historySource === 'baibai' ? 'baibai' : 'floors';
     if (has('reuseBaibaiStripTags') && typeof input.reuseBaibaiStripTags === 'boolean') next.reuseBaibaiStripTags = input.reuseBaibaiStripTags;
     if (has('customStripTags') && typeof input.customStripTags === 'string') next.customStripTags = input.customStripTags;
     if (has('promptPresets')) next.promptPresets = normalizePromptPresets(input.promptPresets);
@@ -2100,6 +2123,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     getApiJob() { return { ...apiJob }; },
     listChannels() { return api.discoverChannels(context()); },
     readBaibaiShared() { return api.readBaibaiShared(context()); },
+    baibaiAvailable() { return api.baibaiAvailable(); },
     testActiveChannel() { return api.testChannel(api.resolveActiveChannel(settingsFor(context()), context())); },
     fetchCustomModels(url, key) { return api.fetchModels(url, key); },
     generateForFloor,
@@ -2326,13 +2350,21 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .rdpc-tab { min-height:32px; border:0; border-radius:7px; background:transparent; color:var(--muted); font-size:12px; font-weight:500; padding:4px 6px; transition:background .15s,color .15s; }
 .rdpc-tab[aria-selected='true'] { background:var(--paper); color:var(--accent); box-shadow:0 1px 4px var(--shadow); }
 .rdpc-settings-scroll { min-height:0; flex:1; overflow-y:auto; overscroll-behavior:contain; padding:0 1px 4px; scrollbar-width:thin; }
+.rdpc-group { border:1px solid var(--line); border-radius:9px; margin:0 0 8px; overflow:hidden; }
+.rdpc-group-head { display:flex; align-items:center; gap:8px; width:100%; min-height:38px; padding:0 11px; border:0; background:var(--soft); color:var(--ink); font-size:13px; font-weight:500; text-align:left; }
+.rdpc-group-title { flex-shrink:0; white-space:nowrap; }
+.rdpc-group-hint { flex:1; min-width:0; text-align:right; color:var(--muted); font-size:11px; font-weight:400; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.rdpc-group-chev { flex-shrink:0; width:7px; height:7px; margin:0 3px 3px 2px; border-right:1.5px solid var(--muted); border-bottom:1.5px solid var(--muted); transform:rotate(45deg); transition:transform .15s; }
+.rdpc-group-head[aria-expanded='true'] .rdpc-group-chev { transform:rotate(-135deg); margin-bottom:-2px; }
+.rdpc-group-body { padding:2px 11px 8px; }
+.rdpc-group-body > .rdpc-setting:last-child { border-bottom:0; }
 .rdpc-section-title { margin:12px 0 8px; color:var(--muted); font-size:12px; line-height:1.5; font-weight:400; }
 .rdpc-section-title:first-child { margin-top:2px; }
 .rdpc-status-card { padding:10px 12px; border-radius:9px; background:var(--soft); border:1px solid var(--line); margin-bottom:10px; }
 .rdpc-status-text { font-size:12px; line-height:1.6; color:var(--ink); white-space:pre-line; overflow-wrap:anywhere; }
 .rdpc-status-bar { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-top:8px; }
 .rdpc-seg { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin:4px 0 8px; }
-.rdpc-seg-btn { min-height:34px; border:1px solid var(--line); border-radius:7px; background:transparent; color:var(--muted); font-size:12px; padding:4px 6px; }
+.rdpc-seg-btn { white-space:nowrap; min-height:34px; border:1px solid var(--line); border-radius:7px; background:transparent; color:var(--muted); font-size:12px; padding:4px 6px; }
 .rdpc-seg-btn[aria-pressed='true'] { color:var(--accent); border-color:var(--accent); background:var(--soft); font-weight:500; }
 .rdpc-themes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
 .rdpc-theme-card { min-width:0; display:flex; flex-direction:column; align-items:center; gap:6px; border:1px solid var(--line); border-radius:8px; padding:8px 5px 6px; background:transparent; color:var(--muted); font-size:11px; line-height:1.4; }
@@ -2341,7 +2373,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .rdpc-theme-preview::before,.rdpc-theme-preview::after { content:''; position:absolute; left:7px; height:2px; border-radius:2px; background:var(--preview-ink); opacity:.65; }
 .rdpc-theme-preview::before { top:7px; width:22px; }.rdpc-theme-preview::after { top:13px; width:15px; background:var(--preview-accent); }
 .rdpc-setting { display:flex; align-items:center; justify-content:space-between; gap:10px; min-height:44px; border-bottom:1px solid var(--line); padding:5px 0; }
-.rdpc-setting label,.rdpc-setting-label { flex:1; font-size:13px; min-width:0; }
+.rdpc-setting label,.rdpc-setting-label { flex:1; font-size:13px; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .rdpc-setting input[type='number'] { width:72px; min-height:34px; border:1px solid var(--line); border-radius:7px; padding:4px 6px; background:var(--soft); color:var(--ink); font-size:14px; }
 .rdpc-setting input[type='text'],.rdpc-setting input[type='password'],.rdpc-setting select { min-width:0; flex:1; max-width:240px; min-height:34px; border:1px solid var(--line); border-radius:7px; padding:4px 8px; background:var(--soft); color:var(--ink); font-size:13px; }
 .rdpc-setting input[type='checkbox'] { width:18px; height:18px; margin:0 2px 0 0; accent-color:var(--accent); flex-shrink:0; }
@@ -2351,14 +2383,15 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .rdpc-textarea { width:100%; min-height:96px; resize:vertical; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--soft); color:var(--ink); font-size:12px; line-height:1.6; }
 .rdpc-textarea.rdpc-tall { min-height:165px; }
 .rdpc-textarea.rdpc-short { min-height:56px; }
-.rdpc-inline-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-.rdpc-inline-row select,.rdpc-inline-row input[type='text'] { flex:1; min-width:120px; min-height:34px; border:1px solid var(--line); border-radius:7px; padding:4px 8px; background:var(--soft); color:var(--ink); font-size:12px; }
+.rdpc-inline-row { display:flex; align-items:center; gap:6px; flex-wrap:nowrap; min-width:0; }
+.rdpc-inline-row select,.rdpc-inline-row input[type='text'] { flex:1; min-width:0; min-height:34px; border:1px solid var(--line); border-radius:7px; padding:4px 8px; background:var(--soft); color:var(--ink); font-size:12px; }
 .rdpc-block-list { display:flex; flex-direction:column; gap:6px; margin:6px 0 10px; }
-.rdpc-block-row { display:flex; align-items:center; gap:6px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:var(--soft); font-size:12px; }
-.rdpc-block-name { flex:1; min-width:0; color:var(--ink); font-weight:500; }
-.rdpc-chip-row { display:flex; flex-wrap:wrap; gap:5px; }
-.rdpc-chip { border:1px solid var(--line); border-radius:6px; padding:2px 7px; background:var(--paper); color:var(--accent); font-size:11px; }
-.rdpc-mini-btn { min-height:28px; padding:2px 8px; border:1px solid var(--line); border-radius:6px; background:var(--paper); color:var(--ink); font-size:11px; white-space:nowrap; }
+.rdpc-block-row { display:flex; align-items:center; flex-wrap:nowrap; gap:5px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:var(--soft); font-size:12px; }
+.rdpc-block-name { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--ink); font-weight:500; }
+.rdpc-chip-row { display:flex; flex-wrap:nowrap; gap:5px; overflow-x:auto; scrollbar-width:none; margin-bottom:6px; }
+.rdpc-chip-row::-webkit-scrollbar { display:none; }
+.rdpc-chip { flex-shrink:0; white-space:nowrap; border:1px solid var(--line); border-radius:6px; padding:2px 7px; background:var(--paper); color:var(--accent); font-size:11px; }
+.rdpc-mini-btn { flex-shrink:0; min-height:28px; padding:2px 8px; border:1px solid var(--line); border-radius:6px; background:var(--paper); color:var(--ink); font-size:11px; white-space:nowrap; }
 .rdpc-mini-btn.rdpc-accent { color:var(--accent); border-color:var(--accent); }
 .rdpc-mini-btn.rdpc-danger { color:#c05656; }
 .rdpc-inline-box { display:flex; align-items:center; gap:6px; padding:8px; margin:6px 0; border:1px solid var(--accent); border-radius:8px; background:var(--soft); }
@@ -2464,7 +2497,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       customApi: { ...DP_DEFAULTS.customApi, ...(value.customApi || {}) },
       contextFloors: bounded(value.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: value.includeWorldInfo === true,
-      reuseBaibaiJailbreak: value.reuseBaibaiJailbreak !== false,
+      historySource: value.historySource === 'baibai' ? 'baibai' : 'floors',
       reuseBaibaiStripTags: value.reuseBaibaiStripTags !== false,
       customStripTags: typeof value.customStripTags === 'string' ? value.customStripTags : '',
       activePresetId: presets.some(p => p.id === value.activePresetId) ? value.activePresetId : presets[0].id,
@@ -3049,8 +3082,30 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     }
   }
 
+  const groupState = new Map();
+  function group(scroll, key, title, defaultOpen = false, hint = '') {
+    const wrap = node('section', 'rdpc-group');
+    const head = node('button', 'rdpc-group-head'); head.type = 'button';
+    const titleEl = node('span', 'rdpc-group-title', title);
+    const hintEl = node('span', 'rdpc-group-hint', hint);
+    const chev = node('span', 'rdpc-group-chev'); chev.setAttribute('aria-hidden', 'true');
+    head.append(titleEl, hintEl, chev);
+    const body = node('div', 'rdpc-group-body');
+    const gk = activeSettingsTab + ':' + key;
+    const isOpen = () => groupState.has(gk) ? groupState.get(gk) : defaultOpen;
+    const apply = () => { const o = isOpen(); body.hidden = !o; head.setAttribute('aria-expanded', String(o)); };
+    head.addEventListener('click', () => { groupState.set(gk, !isOpen()); apply(); queueGeometry(); });
+    apply();
+    wrap.append(head, body); scroll.append(wrap);
+    return { body, setTitle: t => { titleEl.textContent = t; }, setHint: t => { hintEl.textContent = t; } };
+  }
+  function settingRow(label, control) {
+    const row = node('div', 'rdpc-setting');
+    row.append(node('label', '', label), control);
+    return row;
+  }
+
   function renderGeneralTab(scroll, view) {
-    // 状态区（独立 API 加载态只在此处展示）
     const statusCard = node('div', 'rdpc-status-card');
     const statusTextEl = node('div', 'rdpc-status-text', '');
     const statusBarEl = node('div', 'rdpc-status-bar');
@@ -3060,52 +3115,43 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     scroll.append(statusCard);
     Object.assign(view, { statusTextEl, statusBarEl, rawBox });
 
-    // 生成模式
-    scroll.append(node('h3', 'rdpc-section-title', '生成模式'));
+    const modeNames = { 'api-auto': '独立自动', 'api-manual': '独立手动', same: '同次附带' };
+    const g1 = group(scroll, 'mode', '生成模式', true, modeNames[prefs.mode]);
     const seg = node('div', 'rdpc-seg');
     view.modeButtons = new Map();
-    for (const [key, label] of [['api-auto', '独立自动'], ['api-manual', '独立手动'], ['same', '同次附带']]) {
-      const btn = node('button', 'rdpc-seg-btn', label);
-      btn.type = 'button';
+    for (const [key, label] of Object.entries(modeNames)) {
+      const btn = node('button', 'rdpc-seg-btn', label); btn.type = 'button';
       btn.setAttribute('aria-pressed', String(prefs.mode === key));
-      btn.addEventListener('click', () => void queuePreferencePatch({ mode: key }));
-      view.modeButtons.set(key, btn);
-      seg.append(btn);
+      btn.addEventListener('click', () => { g1.setHint(label); void queuePreferencePatch({ mode: key }); });
+      view.modeButtons.set(key, btn); seg.append(btn);
     }
-    scroll.append(seg, node('p', 'rdpc-help', '独立自动在正文输出后自动调用副接口；独立手动仅通过楼层更多菜单或上方按钮触发；同次附带随主正文一起输出。'));
+    g1.body.append(seg, node('p', 'rdpc-help', '自动在正文结束后调用独立接口；手动从楼层更多菜单触发；同次附带随正文一起输出。'));
 
-    // 数量范围与气泡字号
-    scroll.append(node('h3', 'rdpc-section-title', '数量与气泡'));
+    const g2 = group(scroll, 'count', '数量与气泡', false);
     view.ranges = {};
     for (const [key, label, unit] of [['pointRange', '段评点数', '处'], ['commentRange', '主评条数', '条']]) {
-      const row = node('div', 'rdpc-setting rdpc-range-setting'), title = node('div', 'rdpc-setting-label', label), inputs = node('div', 'rdpc-range-inputs');
+      const row = node('div', 'rdpc-setting'), inputs = node('div', 'rdpc-range-inputs'); inputs.style.margin = '0';
       view.ranges[key] = {};
       for (const edge of ['min', 'max']) {
         if (edge === 'max') inputs.append(node('span', '', '至'));
         const input = node('input'); input.type = 'number'; input.min = '1'; input.max = '12'; input.step = '1'; input.inputMode = 'numeric';
-        input.value = String(prefs[key][edge]);
-        inputs.append(input); view.ranges[key][edge] = input;
+        input.value = String(prefs[key][edge]); inputs.append(input); view.ranges[key][edge] = input;
       }
-      inputs.append(node('span', '', unit)); row.append(title, inputs); scroll.append(row);
+      inputs.append(node('span', '', unit)); row.append(node('label', '', label), inputs); g2.body.append(row);
     }
+    const scaleInput = node('input'); scaleInput.type = 'number'; scaleInput.min = '55'; scaleInput.max = '75'; scaleInput.step = '1'; scaleInput.inputMode = 'numeric'; scaleInput.value = String(prefs.markerScale);
+    g2.body.append(settingRow('气泡字号', scaleInput));
 
-    const scaleRow = node('div', 'rdpc-setting'), scaleLabel = node('label', '', '气泡字号比例'), scaleInput = node('input');
-    scaleInput.type = 'number'; scaleInput.min = '55'; scaleInput.max = '75'; scaleInput.step = '1'; scaleInput.inputMode = 'numeric'; scaleInput.value = String(prefs.markerScale);
-    scaleRow.append(scaleLabel, scaleInput); scroll.append(scaleRow);
-    view.markerScaleInput = scaleInput;
-
-    // 版本与热更新
-    scroll.append(node('h3', 'rdpc-section-title', '版本与更新'));
+    const g3 = group(scroll, 'ver', '版本更新', false, DP_META.VERSION);
     const verRow = node('div', 'rdpc-setting');
-    const verText = '版本 ' + DP_META.VERSION + (DP_META.BUILD_HASH && !DP_META.BUILD_HASH.startsWith('__') ? ' · ' + DP_META.BUILD_HASH.slice(0, 7) : '');
-    const updBtn = node('button', 'rdpc-button', '检查更新');
-    updBtn.type = 'button';
+    const verText = DP_META.VERSION + (DP_META.BUILD_HASH && !DP_META.BUILD_HASH.startsWith('__') ? ' · ' + DP_META.BUILD_HASH.slice(0, 7) : '');
+    const updBtn = node('button', 'rdpc-button', '检查更新'); updBtn.type = 'button';
     updBtn.addEventListener('click', async () => {
       updBtn.disabled = true;
       try { await controller?.checkHotUpdate?.(); } finally { updBtn.disabled = false; }
     });
-    verRow.append(node('span', 'rdpc-setting-label', verText), updBtn);
-    scroll.append(verRow);
+    verRow.append(node('span', 'rdpc-setting-label', '版本 ' + verText), updBtn);
+    g3.body.append(verRow);
 
     view.saveHandler = async () => {
       const patch = {};
@@ -3113,67 +3159,51 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
         const inputs = view.ranges[key], range = {};
         for (const edge of ['min', 'max']) {
           const v = Number(inputs[edge].value);
-          if (!inputs[edge].value || !Number.isInteger(v) || v < 1 || v > 12) { inputs[edge].focus(); notice(label + '请填写 1 至 12 之间的整数', true); return false; }
+          if (!inputs[edge].value || !Number.isInteger(v) || v < 1 || v > 12) { inputs[edge].focus(); notice(label + '请填 1 至 12 的整数', true); return false; }
           range[edge] = v;
         }
         if (range.min > range.max) { inputs.min.focus(); notice(label + '最少不能大于最多', true); return false; }
         patch[key] = range;
       }
       const ms = Number(scaleInput.value);
-      if (!scaleInput.value || !Number.isInteger(ms) || ms < 55 || ms > 75) { scaleInput.focus(); notice('气泡字号比例请填写 55 至 75', true); return false; }
+      if (!scaleInput.value || !Number.isInteger(ms) || ms < 55 || ms > 75) { scaleInput.focus(); notice('气泡字号请填 55 至 75', true); return false; }
       patch.markerScale = ms;
       const ok = await queuePreferencePatch(patch);
-      if (ok) notice('已保存常规设置');
+      if (ok) notice('已保存');
       return ok;
     };
   }
 
   function renderApiTab(scroll, view) {
-    scroll.append(node('h3', 'rdpc-section-title', '接口渠道'));
-
-    const chField = node('div', 'rdpc-field');
+    const g1 = group(scroll, 'channel', '接口渠道', true);
     const chRow = node('div', 'rdpc-inline-row');
     const chSelect = node('select');
-    const refreshBtn = node('button', 'rdpc-mini-btn', '刷新');
-    const testBtn = node('button', 'rdpc-mini-btn rdpc-accent', '测试');
-    refreshBtn.type = 'button'; testBtn.type = 'button';
+    const refreshBtn = node('button', 'rdpc-mini-btn', '刷新'); refreshBtn.type = 'button';
+    const testBtn = node('button', 'rdpc-mini-btn rdpc-accent', '测试'); testBtn.type = 'button';
+    const customBox = node('div');
 
+    function toggleCustomBox() { customBox.hidden = chSelect.value !== '__custom__'; queueGeometry(); }
     function populateChannels() {
       const channels = controller?.listChannels?.() || [];
       const currentKey = chSelect.value || prefs.channelKey;
       chSelect.replaceChildren();
-      if (channels.length) {
-        for (const ch of channels) {
-          const opt = node('option', '', ch.sourceLabel + ' · ' + ch.name + ' · ' + ch.model);
-          opt.value = ch.key;
-          chSelect.append(opt);
-        }
-      } else {
-        const emptyOpt = node('option', '', '未检测到柏宝书渠道');
-        emptyOpt.value = '';
-        chSelect.append(emptyOpt);
+      for (const ch of channels) {
+        const opt = node('option', '', ch.name + ' · ' + ch.model); opt.value = ch.key; chSelect.append(opt);
       }
-      const mainOpt = node('option', '', '跟随主接口');
-      mainOpt.value = '__main__';
-      chSelect.append(mainOpt);
-      const customOpt = node('option', '', '自定义接口');
-      customOpt.value = '__custom__';
-      chSelect.append(customOpt);
-
+      const mainOpt = node('option', '', '跟随主接口'); mainOpt.value = '__main__'; chSelect.append(mainOpt);
+      const customOpt = node('option', '', '自定义接口'); customOpt.value = '__custom__'; chSelect.append(customOpt);
       if (Array.from(chSelect.options).some(o => o.value === currentKey)) chSelect.value = currentKey;
-      else if (channels.length) chSelect.value = channels[0].key;
-      else chSelect.value = '__main__';
+      else chSelect.value = channels.length ? channels[0].key : '__main__';
+      g1.setHint(channels.length ? '柏宝书 ' + channels.length + ' 个' : '未检测到柏宝书');
       toggleCustomBox();
     }
 
-    const customBox = node('div');
     const urlInput = node('input'); urlInput.type = 'text'; urlInput.placeholder = 'https://api.example.com/v1'; urlInput.value = prefs.customApi?.url || '';
     const keyInput = node('input'); keyInput.type = 'password'; keyInput.placeholder = 'sk-...'; keyInput.value = prefs.customApi?.key || '';
-    const modelInput = node('input'); modelInput.type = 'text'; modelInput.placeholder = '模型名称'; modelInput.value = prefs.customApi?.model || '';
+    const modelInput = node('input'); modelInput.type = 'text'; modelInput.placeholder = '模型'; modelInput.value = prefs.customApi?.model || '';
     const fetchBtn = node('button', 'rdpc-mini-btn', '拉取'); fetchBtn.type = 'button';
     const modelDatalist = node('datalist'); modelDatalist.id = 'dp-custom-models';
     modelInput.setAttribute('list', 'dp-custom-models');
-
     fetchBtn.addEventListener('click', async () => {
       fetchBtn.disabled = true;
       try {
@@ -3185,20 +3215,14 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       } catch (err) { notice(err?.message || '拉取失败', true); }
       finally { fetchBtn.disabled = false; }
     });
-
     const streamInput = node('input'); streamInput.type = 'checkbox'; streamInput.checked = Boolean(prefs.customApi?.stream);
     const prefillInput = node('input'); prefillInput.type = 'checkbox'; prefillInput.checked = prefs.customApi?.prefill !== false;
+    const mWrap = node('div', 'rdpc-inline-row'); mWrap.style.cssText = 'flex:1;min-width:0;justify-content:flex-end'; mWrap.append(modelInput, fetchBtn, modelDatalist);
+    const r3 = node('div', 'rdpc-setting'); r3.append(node('label', '', '模型'), mWrap);
+    customBox.append(settingRow('地址', urlInput), settingRow('密钥', keyInput), r3, settingRow('流式', streamInput), settingRow('预填充', prefillInput));
 
-    const r1 = node('div', 'rdpc-setting'); r1.append(node('label', '', '接口地址'), urlInput);
-    const r2 = node('div', 'rdpc-setting'); r2.append(node('label', '', '密钥'), keyInput);
-    const r3 = node('div', 'rdpc-setting'); const mWrap = node('div', 'rdpc-inline-row'); mWrap.style.flex = '1'; mWrap.style.justifyContent = 'flex-end'; mWrap.append(modelInput, fetchBtn, modelDatalist); r3.append(node('label', '', '模型'), mWrap);
-    const r4 = node('div', 'rdpc-setting'); r4.append(node('label', '', '流式传输'), streamInput);
-    const r5 = node('div', 'rdpc-setting'); r5.append(node('label', '', '允许预填充'), prefillInput);
-    customBox.append(r1, r2, r3, r4, r5);
-
-    function toggleCustomBox() { customBox.hidden = chSelect.value !== '__custom__'; queueGeometry(); }
     chSelect.addEventListener('change', toggleCustomBox);
-    refreshBtn.addEventListener('click', () => { populateChannels(); notice('已同步最新渠道列表'); });
+    refreshBtn.addEventListener('click', () => { populateChannels(); notice('已刷新渠道'); });
     testBtn.addEventListener('click', async () => {
       testBtn.disabled = true;
       try {
@@ -3208,69 +3232,25 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       } catch (err) { notice(err?.message || '测试失败', true); }
       finally { testBtn.disabled = false; }
     });
-
     chRow.append(chSelect, refreshBtn, testBtn);
-    chField.append(chRow, node('p', 'rdpc-help', '直接复用柏宝书与柏宝绘已保存的副接口渠道，请求经酒馆服务端代理。'));
-    scroll.append(chField, customBox);
+    g1.body.append(chRow, node('p', 'rdpc-help', '直接复用柏宝书已保存的渠道，请求经酒馆服务端代理。'), customBox);
     populateChannels();
 
-    // 参数微调
-    scroll.append(node('h3', 'rdpc-section-title', '参数微调'));
-    const tempRow = node('div', 'rdpc-setting'), tempInput = node('input');
-    tempInput.type = 'number'; tempInput.min = '0'; tempInput.max = '2'; tempInput.step = '0.05'; tempInput.placeholder = '默认';
+    const g2 = group(scroll, 'param', '参数微调', false);
+    const tempInput = node('input'); tempInput.type = 'number'; tempInput.min = '0'; tempInput.max = '2'; tempInput.step = '0.05'; tempInput.placeholder = '默认';
     tempInput.value = prefs.overrideTemp != null ? String(prefs.overrideTemp) : '';
-    tempRow.append(node('label', '', '温度覆盖'), tempInput);
-
-    const tokRow = node('div', 'rdpc-setting'), tokInput = node('input');
-    tokInput.type = 'number'; tokInput.min = '256'; tokInput.max = '32768'; tokInput.step = '256'; tokInput.placeholder = '默认';
+    const tokInput = node('input'); tokInput.type = 'number'; tokInput.min = '256'; tokInput.max = '32768'; tokInput.step = '256'; tokInput.placeholder = '默认';
     tokInput.value = prefs.overrideMaxTokens != null ? String(prefs.overrideMaxTokens) : '';
-    tokRow.append(node('label', '', '输出上限覆盖'), tokInput);
-    scroll.append(tempRow, tokRow);
-
-    // 上下文与清洗
-    scroll.append(node('h3', 'rdpc-section-title', '上下文与清洗'));
-    const ctxRow = node('div', 'rdpc-setting'), ctxInput = node('input');
-    ctxInput.type = 'number'; ctxInput.min = '0'; ctxInput.max = '10'; ctxInput.step = '1'; ctxInput.inputMode = 'numeric';
-    ctxInput.value = String(prefs.contextFloors);
-    ctxRow.append(node('label', '', '前文参考楼数'), ctxInput);
-
-    const wiRow = node('div', 'rdpc-setting'), wiInput = node('input');
-    wiInput.type = 'checkbox'; wiInput.checked = prefs.includeWorldInfo === true;
-    wiRow.append(node('label', '', '附带激活世界书'), wiInput);
-
-    const bbStripRow = node('div', 'rdpc-setting'), bbStripInput = node('input');
-    bbStripInput.type = 'checkbox'; bbStripInput.checked = prefs.reuseBaibaiStripTags !== false;
-    bbStripRow.append(node('label', '', '复用柏宝书清洗标签'), bbStripInput);
-
-    const stripRow = node('div', 'rdpc-setting'), stripInput = node('input');
-    stripInput.type = 'text'; stripInput.placeholder = '如 status, snow'; stripInput.value = prefs.customStripTags || '';
-    stripRow.append(node('label', '', '额外清洗标签'), stripInput);
-
-    scroll.append(ctxRow, wiRow, bbStripRow, stripRow, node('p', 'rdpc-help', '开启世界书时自动沿用柏宝书的排除规则；额外清洗标签用逗号分隔。'));
+    g2.body.append(settingRow('温度', tempInput), settingRow('输出上限', tokInput), node('p', 'rdpc-help', '留空沿用渠道自身的参数。'));
 
     view.saveHandler = async (silent = false) => {
-      const cf = Number(ctxInput.value);
-      if (ctxInput.value === '' || !Number.isInteger(cf) || cf < 0 || cf > 10) { ctxInput.focus(); notice('前文参考楼数请填写 0 至 10', true); return false; }
-      const patch = {
+      const ok = await queuePreferencePatch({
         channelKey: chSelect.value,
         overrideTemp: tempInput.value.trim() === '' ? null : Number(tempInput.value),
         overrideMaxTokens: tokInput.value.trim() === '' ? null : Number(tokInput.value),
-        customApi: {
-          url: urlInput.value.trim(),
-          key: keyInput.value.trim(),
-          model: modelInput.value.trim(),
-          temperature: 1.0,
-          maxTokens: 4096,
-          stream: streamInput.checked,
-          prefill: prefillInput.checked,
-        },
-        contextFloors: cf,
-        includeWorldInfo: wiInput.checked,
-        reuseBaibaiStripTags: bbStripInput.checked,
-        customStripTags: stripInput.value.trim(),
-      };
-      const ok = await queuePreferencePatch(patch);
-      if (ok && !silent) notice('已保存接口设置');
+        customApi: { url: urlInput.value.trim(), key: keyInput.value.trim(), model: modelInput.value.trim(), temperature: 1.0, maxTokens: 4096, stream: streamInput.checked, prefill: prefillInput.checked },
+      });
+      if (ok && !silent) notice('已保存');
       return ok;
     };
   }
@@ -3280,25 +3260,24 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     let activeId = prefs.activePresetId;
     let blocks = prefs.promptBlocks.map(b => ({ ...b }));
     const currentPreset = () => presets.find(p => p.id === activeId) || presets[0];
+    const sameMode = prefs.mode === 'same';
 
-    // 1. 预设栏 + 行内新建/改名/删除确认（零原生弹窗）
-    scroll.append(node('h3', 'rdpc-section-title', '提示词预设'));
+    // 预设
+    const gp = group(scroll, 'preset', '预设', true);
     const presetRow = node('div', 'rdpc-inline-row');
     const presetSelect = node('select');
     const addBtn = node('button', 'rdpc-mini-btn', '新建'); addBtn.type = 'button';
     const renBtn = node('button', 'rdpc-mini-btn', '改名'); renBtn.type = 'button';
     const delBtn = node('button', 'rdpc-mini-btn rdpc-danger', '删除'); delBtn.type = 'button';
-    const resetBtn = node('button', 'rdpc-mini-btn', '恢复默认'); resetBtn.type = 'button';
+    const resetBtn = node('button', 'rdpc-mini-btn', '重置'); resetBtn.type = 'button';
     const inlineHost = node('div');
-
     presetRow.append(presetSelect, addBtn, renBtn, delBtn, resetBtn);
-    scroll.append(presetRow, inlineHost);
+    gp.body.append(presetRow, inlineHost);
 
-    // 2. 发送顺序（独立接口模式）
-    scroll.append(node('h3', 'rdpc-section-title', '发送顺序'));
+    // 发送顺序
+    const gb = group(scroll, 'order', '发送顺序', true, sameMode ? '同次附带不适用' : '');
     const blockListEl = node('div', 'rdpc-block-list');
-    scroll.append(blockListEl);
-
+    gb.body.append(blockListEl, node('p', 'rdpc-help', '从上到下依次发送；点角色名可在 system 与 user 间切换。'));
     function renderBlocks() {
       blockListEl.replaceChildren();
       blocks.forEach((blk, idx) => {
@@ -3309,103 +3288,88 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
         const nameEl = node('span', 'rdpc-block-name', blk.label);
         const roleBtn = node('button', 'rdpc-mini-btn', blk.role); roleBtn.type = 'button';
         if (blk.id === 'prefill') roleBtn.disabled = true;
-        roleBtn.addEventListener('click', () => {
-          blk.role = blk.role === 'system' ? 'user' : 'system';
-          roleBtn.textContent = blk.role;
-        });
-        const upBtn = node('button', 'rdpc-mini-btn', '上移'); upBtn.type = 'button'; upBtn.disabled = idx === 0;
-        upBtn.addEventListener('click', () => {
-          if (idx <= 0) return;
-          [blocks[idx - 1], blocks[idx]] = [blocks[idx], blocks[idx - 1]];
-          renderBlocks();
-        });
-        const downBtn = node('button', 'rdpc-mini-btn', '下移'); downBtn.type = 'button'; downBtn.disabled = idx === blocks.length - 1;
-        downBtn.addEventListener('click', () => {
-          if (idx >= blocks.length - 1) return;
-          [blocks[idx], blocks[idx + 1]] = [blocks[idx + 1], blocks[idx]];
-          renderBlocks();
-        });
-        row.append(toggle, nameEl, roleBtn, upBtn, downBtn);
-        blockListEl.append(row);
+        roleBtn.addEventListener('click', () => { blk.role = blk.role === 'system' ? 'user' : 'system'; roleBtn.textContent = blk.role; });
+        const upBtn = node('button', 'rdpc-mini-btn', '上'); upBtn.type = 'button'; upBtn.disabled = idx === 0;
+        upBtn.addEventListener('click', () => { if (idx > 0) { [blocks[idx - 1], blocks[idx]] = [blocks[idx], blocks[idx - 1]]; renderBlocks(); } });
+        const downBtn = node('button', 'rdpc-mini-btn', '下'); downBtn.type = 'button'; downBtn.disabled = idx === blocks.length - 1;
+        downBtn.addEventListener('click', () => { if (idx < blocks.length - 1) { [blocks[idx], blocks[idx + 1]] = [blocks[idx + 1], blocks[idx]]; renderBlocks(); } });
+        row.append(toggle, nameEl, roleBtn, upBtn, downBtn); blockListEl.append(row);
       });
     }
     renderBlocks();
 
-    // 3. 破限指令
-    const bbShared = controller?.readBaibaiShared?.() || { jailbreak: '' };
-    const jbSwitchRow = node('div', 'rdpc-setting');
-    const jbReuseInput = node('input'); jbReuseInput.type = 'checkbox'; jbReuseInput.checked = prefs.reuseBaibaiJailbreak !== false;
-    jbSwitchRow.append(node('label', '', '复用柏宝书破限'), jbReuseInput);
-    scroll.append(jbSwitchRow);
+    // 本次输入
+    const gi = group(scroll, 'input', '本次输入', true, '前文 ' + prefs.contextFloors + ' 楼');
+    const ctxInput = node('input'); ctxInput.type = 'number'; ctxInput.min = '0'; ctxInput.max = '10'; ctxInput.step = '1'; ctxInput.inputMode = 'numeric'; ctxInput.value = String(prefs.contextFloors);
+    ctxInput.addEventListener('input', () => gi.setHint('前文 ' + ctxInput.value + ' 楼'));
+    const bbOk = Boolean(controller?.baibaiAvailable?.());
+    const srcSelect = node('select');
+    for (const [v, t] of [['floors', '楼层正文'], ['baibai', bbOk ? '柏宝书摘要' : '柏宝书摘要 未检测到']]) {
+      const o = node('option', '', t); o.value = v; srcSelect.append(o);
+    }
+    srcSelect.value = prefs.historySource === 'baibai' ? 'baibai' : 'floors';
+    const wiInput = node('input'); wiInput.type = 'checkbox'; wiInput.checked = prefs.includeWorldInfo === true;
+    const bbStripInput = node('input'); bbStripInput.type = 'checkbox'; bbStripInput.checked = prefs.reuseBaibaiStripTags !== false;
+    const stripInput = node('input'); stripInput.type = 'text'; stripInput.placeholder = 'status, snow'; stripInput.value = prefs.customStripTags || '';
+    gi.body.append(
+      settingRow('前文楼数', ctxInput), settingRow('前文来源', srcSelect), settingRow('附带世界书', wiInput),
+      settingRow('柏宝书清洗', bbStripInput), settingRow('额外清洗', stripInput),
+      node('p', 'rdpc-help', '前文楼数为 0 则不发前文；柏宝书摘要用其压缩剧情，无摘要时自动退回楼层正文。世界书沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
 
-    const jbField = node('div', 'rdpc-field');
-    const jbHead = node('div', 'rdpc-field-head');
-    jbHead.append(node('span', 'rdpc-field-label', bbShared.jailbreak ? '破限覆盖 · 留空则用柏宝书' : '破限指令'));
-    const jbArea = node('textarea', 'rdpc-textarea rdpc-short');
-    jbArea.placeholder = bbShared.jailbreak ? '当前已检测到柏宝书破限，留空直接复用' : '选填，留空则不发送';
-    jbField.append(jbHead, jbArea);
-    scroll.append(jbField);
+    // 文本
+    const gj = group(scroll, 'jb', '破限指令', false);
+    const jbArea = node('textarea', 'rdpc-textarea rdpc-short'); jbArea.placeholder = '选填，留空则不发送';
+    gj.body.append(jbArea);
 
-    // 4. 核心规则提示词（区分独立接口与同次附带）
-    const coreField = node('div', 'rdpc-field');
-    const coreHead = node('div', 'rdpc-field-head');
-    const coreLabel = node('span', 'rdpc-field-label', prefs.mode === 'same' ? '同次附带规则' : '独立接口规则');
-    const chipRow = node('div', 'rdpc-chip-row');
+    const gc = group(scroll, 'core', sameMode ? '同次规则' : '核心规则', true);
     const coreArea = node('textarea', 'rdpc-textarea rdpc-tall');
+    const chipRow = node('div', 'rdpc-chip-row');
     for (const v of ['{{pointMin}}', '{{pointMax}}', '{{commentMin}}', '{{commentMax}}']) {
       const chip = node('button', 'rdpc-chip', v); chip.type = 'button';
       chip.addEventListener('click', () => {
-        const s = coreArea.selectionStart ?? coreArea.value.length;
-        const e = coreArea.selectionEnd ?? coreArea.value.length;
+        const s = coreArea.selectionStart ?? coreArea.value.length, e = coreArea.selectionEnd ?? coreArea.value.length;
         coreArea.value = coreArea.value.slice(0, s) + v + coreArea.value.slice(e);
-        coreArea.focus();
-        coreArea.setSelectionRange(s + v.length, s + v.length);
+        coreArea.focus(); coreArea.setSelectionRange(s + v.length, s + v.length);
       });
       chipRow.append(chip);
     }
-    coreHead.append(coreLabel, chipRow);
-    coreField.append(coreHead, coreArea);
-    scroll.append(coreField);
+    gc.body.append(chipRow, coreArea);
 
-    // 5. 结尾预填充
-    const pfField = node('div', 'rdpc-field');
-    pfField.append(node('span', 'rdpc-field-label', '结尾预填充'));
-    const pfArea = node('textarea', 'rdpc-textarea rdpc-short');
-    pfArea.placeholder = '选填，如 {"paragraphs":[ ；需在上方开启结尾预填充';
-    pfField.append(pfArea);
-    scroll.append(pfField);
+    const gf = group(scroll, 'prefill', '结尾预填充', false);
+    const pfArea = node('textarea', 'rdpc-textarea rdpc-short'); pfArea.placeholder = '如 {"paragraphs":[ ，需在发送顺序里勾选';
+    gf.body.append(pfArea);
 
-    // 6. 预览区
-    const previewRow = node('div', 'rdpc-inline-row');
-    previewRow.style.marginTop = '8px';
-    const previewBtn = node('button', 'rdpc-mini-btn rdpc-accent', '预览'); previewBtn.type = 'button';
-    previewRow.append(previewBtn);
+    // 预览
+    const gv = group(scroll, 'preview', '预览', false);
+    const previewBtn = node('button', 'rdpc-mini-btn rdpc-accent', '生成预览'); previewBtn.type = 'button';
+    const previewNote = node('p', 'rdpc-help', '');
     const previewBox = node('pre', 'rdpc-preview-box'); previewBox.hidden = true;
-    scroll.append(previewRow, previewBox);
+    gv.body.append(previewBtn, previewNote, previewBox);
 
     function commitDraftToPreset() {
-      const p = currentPreset();
-      if (!p) return;
-      if (prefs.mode === 'same') p.samePrompt = coreArea.value;
-      else p.apiPrompt = coreArea.value;
-      p.jailbreak = jbArea.value;
-      p.prefill = pfArea.value;
+      const p = currentPreset(); if (!p) return;
+      if (sameMode) p.samePrompt = coreArea.value; else p.apiPrompt = coreArea.value;
+      p.jailbreak = jbArea.value; p.prefill = pfArea.value;
     }
-
+    function readInputFields() {
+      const cf = Number(ctxInput.value);
+      return {
+        contextFloors: Number.isInteger(cf) && cf >= 0 && cf <= 10 ? cf : prefs.contextFloors,
+        historySource: srcSelect.value,
+        includeWorldInfo: wiInput.checked,
+        reuseBaibaiStripTags: bbStripInput.checked,
+        customStripTags: stripInput.value.trim(),
+      };
+    }
     function loadPresetToFields() {
       presetSelect.replaceChildren();
-      for (const p of presets) {
-        const opt = node('option', '', p.name); opt.value = p.id;
-        presetSelect.append(opt);
-      }
+      for (const p of presets) { const opt = node('option', '', p.name); opt.value = p.id; presetSelect.append(opt); }
       presetSelect.value = activeId;
       const p = currentPreset();
-      coreArea.value = prefs.mode === 'same' ? (p.samePrompt || '') : (p.apiPrompt || '');
-      jbArea.value = p.jailbreak || '';
-      pfArea.value = p.prefill || '';
+      coreArea.value = sameMode ? (p.samePrompt || '') : (p.apiPrompt || '');
+      jbArea.value = p.jailbreak || ''; pfArea.value = p.prefill || '';
       delBtn.disabled = presets.length <= 1;
     }
-
     function openInlinePrompt(placeholder, initial, onConfirm) {
       inlineHost.replaceChildren();
       const box = node('div', 'rdpc-inline-box');
@@ -3415,130 +3379,92 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       const finish = () => { const val = inp.value.trim(); if (!val) return; inlineHost.replaceChildren(); onConfirm(val); queueGeometry(); };
       okBtn.addEventListener('click', finish);
       cancelBtn.addEventListener('click', () => { inlineHost.replaceChildren(); queueGeometry(); });
-      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); finish(); } else if (e.key === 'Escape') { e.preventDefault(); inlineHost.replaceChildren(); } });
-      box.append(inp, okBtn, cancelBtn);
-      inlineHost.append(box);
-      inp.focus(); queueGeometry();
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); finish(); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); inlineHost.replaceChildren(); } });
+      box.append(inp, okBtn, cancelBtn); inlineHost.append(box); inp.focus(); queueGeometry();
     }
-
     function openInlineConfirm(text, onConfirm) {
       inlineHost.replaceChildren();
       const box = node('div', 'rdpc-inline-box');
-      const msg = node('span', '', text); msg.style.flex = '1'; msg.style.fontSize = '12px';
+      const msg = node('span', '', text); msg.style.cssText = 'flex:1;font-size:12px;min-width:0';
       const okBtn = node('button', 'rdpc-mini-btn rdpc-danger', '确认'); okBtn.type = 'button';
       const cancelBtn = node('button', 'rdpc-mini-btn', '取消'); cancelBtn.type = 'button';
       okBtn.addEventListener('click', () => { inlineHost.replaceChildren(); onConfirm(); queueGeometry(); });
       cancelBtn.addEventListener('click', () => { inlineHost.replaceChildren(); queueGeometry(); });
-      box.append(msg, okBtn, cancelBtn);
-      inlineHost.append(box);
-      queueGeometry();
+      box.append(msg, okBtn, cancelBtn); inlineHost.append(box); queueGeometry();
     }
-
-    presetSelect.addEventListener('change', () => {
-      commitDraftToPreset();
-      activeId = presetSelect.value;
-      loadPresetToFields();
-    });
+    presetSelect.addEventListener('change', () => { commitDraftToPreset(); activeId = presetSelect.value; loadPresetToFields(); });
     addBtn.addEventListener('click', () => {
       commitDraftToPreset();
-      openInlinePrompt('新预设名称', '', name => {
-        const base = currentPreset();
-        const id = 'preset-' + Date.now().toString(36);
+      openInlinePrompt('预设名', '', name => {
+        const base = currentPreset(), id = 'preset-' + Date.now().toString(36);
         presets.push({ id, name, builtin: false, apiPrompt: base.apiPrompt, samePrompt: base.samePrompt, jailbreak: base.jailbreak, prefill: base.prefill });
-        activeId = id;
-        loadPresetToFields();
-        notice('已新建预设，请点击保存');
+        activeId = id; loadPresetToFields(); notice('已新建，记得保存');
       });
     });
-    renBtn.addEventListener('click', () => {
-      const p = currentPreset();
-      openInlinePrompt('预设名称', p.name, name => { p.name = name; loadPresetToFields(); });
-    });
+    renBtn.addEventListener('click', () => { const p = currentPreset(); openInlinePrompt('预设名', p.name, name => { p.name = name; loadPresetToFields(); }); });
     delBtn.addEventListener('click', () => {
       if (presets.length <= 1) return;
       const p = currentPreset();
-      openInlineConfirm('删除预设「' + p.name + '」？', () => {
-        presets = presets.filter(item => item.id !== p.id);
-        activeId = presets[0].id;
-        loadPresetToFields();
-      });
+      openInlineConfirm('删除「' + p.name + '」？', () => { presets = presets.filter(item => item.id !== p.id); activeId = presets[0].id; loadPresetToFields(); });
     });
     resetBtn.addEventListener('click', () => {
-      openInlineConfirm('恢复当前预设与发送顺序为默认？', () => {
+      openInlineConfirm('重置当前预设与顺序？', () => {
         const p = currentPreset();
-        p.apiPrompt = DP_DEFAULT_API_PROMPT;
-        p.samePrompt = DP_DEFAULT_SAME_PROMPT;
-        p.jailbreak = '';
-        p.prefill = '';
+        p.apiPrompt = DP_DEFAULT_API_PROMPT; p.samePrompt = DP_DEFAULT_SAME_PROMPT; p.jailbreak = ''; p.prefill = '';
         blocks = DP_DEFAULT_PROMPT_BLOCKS.map(b => ({ ...b }));
-        loadPresetToFields();
-        renderBlocks();
-        notice('已恢复默认，请点击保存');
+        loadPresetToFields(); renderBlocks(); notice('已重置，记得保存');
       });
     });
-
     previewBtn.addEventListener('click', async () => {
-      if (!previewBox.hidden) { previewBox.hidden = true; queueGeometry(); return; }
       commitDraftToPreset();
-      const draft = { ...prefs, promptPresets: presets, activePresetId: activeId, promptBlocks: blocks, reuseBaibaiJailbreak: jbReuseInput.checked };
+      const draft = { ...prefs, ...readInputFields(), promptPresets: presets, activePresetId: activeId, promptBlocks: blocks };
       previewBtn.disabled = true;
       try {
         const res = await controller.previewPromptMessages(draft);
-        if (res.mode === 'same') {
-          previewBox.textContent = res.samePrompt;
-        } else {
-          previewBox.textContent = res.messages.map((m, i) => `#${i + 1} [${m.role}]\n${m.content}`).join('\n\n' + '─'.repeat(28) + '\n\n');
-        }
-        previewBox.hidden = false;
-        queueGeometry();
+        previewNote.textContent = (res.notes || []).join(' · ');
+        previewBox.textContent = res.mode === 'same'
+          ? res.samePrompt
+          : res.messages.map((m, i) => '#' + (i + 1) + ' [' + m.role + ']\n' + m.content).join('\n\n' + '─'.repeat(24) + '\n\n');
+        previewBox.hidden = false; queueGeometry();
       } catch (err) { notice(err?.message || '预览失败', true); }
       finally { previewBtn.disabled = false; }
     });
-
     loadPresetToFields();
 
     view.saveHandler = async () => {
+      const cf = Number(ctxInput.value);
+      if (ctxInput.value === '' || !Number.isInteger(cf) || cf < 0 || cf > 10) { ctxInput.focus(); notice('前文楼数请填 0 至 10', true); return false; }
       commitDraftToPreset();
-      const ok = await queuePreferencePatch({
-        promptPresets: presets,
-        activePresetId: activeId,
-        promptBlocks: blocks,
-        reuseBaibaiJailbreak: jbReuseInput.checked,
-      });
-      if (ok) notice('已保存提示词设置');
+      const ok = await queuePreferencePatch({ promptPresets: presets, activePresetId: activeId, promptBlocks: blocks, ...readInputFields() });
+      if (ok) notice('已保存');
       return ok;
     };
   }
 
   function renderAppearanceTab(scroll, view) {
-    view.themeButtons = new Map();
-    view.colors = {};
-    view.size = {};
+    view.themeButtons = new Map(); view.colors = {}; view.size = {};
 
-    scroll.append(node('h3', 'rdpc-section-title', '位置与大小'));
-    for (const [key, label, min, max] of [['width', '面板宽度', 240, 1200], ['height', '面板高度', 180, 1600]]) {
-      const row = node('div', 'rdpc-setting'), labelNode = node('label', '', label), input = node('input');
-      input.type = 'number'; input.min = String(min); input.max = String(max); input.step = '1'; input.inputMode = 'numeric';
+    const gl = group(scroll, 'layout', '位置大小', false);
+    for (const [key, label, min, max] of [['width', '宽度', 240, 1200], ['height', '高度', 180, 1600]]) {
+      const input = node('input'); input.type = 'number'; input.min = String(min); input.max = String(max); input.step = '1'; input.inputMode = 'numeric';
       input.addEventListener('change', () => {
         const value = Number(input.value);
-        if (!input.value || !Number.isInteger(value) || value < min || value > max) { notice(label + '请填写 ' + min + ' 至 ' + max, true); refreshScaleView(); return; }
+        if (!input.value || !Number.isInteger(value) || value < min || value > max) { notice(label + '请填 ' + min + ' 至 ' + max, true); refreshScaleView(); return; }
         const measured = applyPanelGeometry(), size = { width: prefs.panelSize?.width || measured?.baseWidth || 480, height: prefs.panelSize?.height || measured?.baseHeight || 520 };
         size[key] = value; void queuePreferencePatch({ panelSize: size });
       });
-      row.append(labelNode, input); scroll.append(row); view.size[key] = input;
+      gl.body.append(settingRow(label, input)); view.size[key] = input;
     }
-
-    const scaleRow = node('div', 'rdpc-setting rdpc-range'), scaleLabel = node('label', '', '整体缩放'), scaleInput = node('input'), scaleOutput = node('output');
+    const scaleRow = node('div', 'rdpc-setting rdpc-range'), scaleInput = node('input'), scaleOutput = node('output');
     scaleInput.type = 'range'; scaleInput.min = '60'; scaleInput.max = '140'; scaleInput.step = '1';
     scaleInput.addEventListener('input', () => void queuePreferencePatch({ panelScale: bounded(scaleInput.value, 60, 140, 100) }));
-    scaleRow.append(scaleLabel, scaleInput, scaleOutput); scroll.append(scaleRow);
+    scaleRow.append(node('label', '', '缩放'), scaleInput, scaleOutput); gl.body.append(scaleRow);
     Object.assign(view, { scaleInput, scaleOutput });
-
-    const resetRow = node('div', 'rdpc-setting'), reset = node('button', 'rdpc-button', '重置布局'); reset.type = 'button';
+    const reset = node('button', 'rdpc-button', '重置'); reset.type = 'button';
     reset.addEventListener('click', () => { cancelGesture(false); void queuePreferencePatch({ panelSize: null, panelScale: 100, panelPosition: null }); });
-    resetRow.append(node('span', 'rdpc-setting-label', '默认尺寸'), reset); scroll.append(resetRow);
+    const resetRow = node('div', 'rdpc-setting'); resetRow.append(node('span', 'rdpc-setting-label', '恢复默认布局'), reset); gl.body.append(resetRow);
 
-    scroll.append(node('h3', 'rdpc-section-title', '主题'));
+    const gt = group(scroll, 'theme', '主题', true);
     const themes = node('div', 'rdpc-themes');
     for (const [key, label] of THEMES) {
       const button = node('button', 'rdpc-theme-card'); button.type = 'button'; button.dataset.theme = key; button.setAttribute('aria-pressed', String(prefs.theme === key));
@@ -3550,25 +3476,24 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       button.addEventListener('click', () => void queuePreferencePatch({ theme: key, glassEnabled: key === 'glass' || (key === 'custom' && glassOn()) }));
       view.themeButtons.set(key, button); themes.append(button);
     }
-    scroll.append(themes);
+    gt.body.append(themes);
 
-    const glassRow = node('div', 'rdpc-setting'), glassLabel = node('label', '', '透明玻璃'), glassInput = node('input'); glassInput.type = 'checkbox';
+    const gg = group(scroll, 'glass', '玻璃效果', false);
+    const glassInput = node('input'); glassInput.type = 'checkbox';
     glassInput.addEventListener('change', () => { const enabled = glassInput.checked; void queuePreferencePatch({ glassEnabled: enabled, ...(!enabled && prefs.theme === 'glass' ? { theme: 'jinjiang' } : {}) }); });
-    glassRow.append(glassLabel, glassInput); scroll.append(glassRow); view.glassInput = glassInput;
-
-    const blurRow = node('div', 'rdpc-setting rdpc-range'), blurLabel = node('label', '', '背景模糊'), blurInput = node('input'), blurOutput = node('output');
+    gg.body.append(settingRow('透明玻璃', glassInput)); view.glassInput = glassInput;
+    const blurRow = node('div', 'rdpc-setting rdpc-range'), blurInput = node('input'), blurOutput = node('output');
     blurInput.type = 'range'; blurInput.min = '0'; blurInput.max = '40'; blurInput.step = '1';
     blurInput.addEventListener('input', () => { const value = bounded(blurInput.value, 0, 40, 12); blurOutput.textContent = String(value); void queuePreferencePatch({ glassBlur: value }); });
-    blurRow.append(blurLabel, blurInput, blurOutput); scroll.append(blurRow);
+    blurRow.append(node('label', '', '模糊'), blurInput, blurOutput); gg.body.append(blurRow);
     Object.assign(view, { blurRow, blurInput, blurOutput });
 
-    const colors = node('section', 'rdpc-color-section'); colors.append(node('h3', 'rdpc-section-title', '颜色'));
+    const gk = group(scroll, 'colors', '颜色', false);
     for (const [key, label] of COLOR_FIELDS) {
-      const row = node('div', 'rdpc-setting'), name = node('label', '', label), input = node('input', 'rdpc-color-input'); input.type = 'color';
+      const input = node('input', 'rdpc-color-input'); input.type = 'color';
       input.addEventListener('input', () => { if (!isHex(input.value)) return; const current = basePalette(); void queuePreferencePatch({ theme: 'custom', glassEnabled: glassOn(), customColors: { ...current, [key]: input.value } }); });
-      row.append(name, input); colors.append(row); view.colors[key] = input;
+      gk.body.append(settingRow(label, input)); view.colors[key] = input;
     }
-    scroll.append(colors);
   }
 
   function openSettings(back = null, tab = activeSettingsTab) {

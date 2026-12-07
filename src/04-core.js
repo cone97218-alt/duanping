@@ -215,7 +215,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       },
       contextFloors: settingNumber(saved.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: saved.includeWorldInfo === true,
-      reuseBaibaiJailbreak: saved.reuseBaibaiJailbreak !== false,
+      historySource: saved.historySource === 'baibai' ? 'baibai' : 'floors',
       reuseBaibaiStripTags: saved.reuseBaibaiStripTags !== false,
       customStripTags: typeof saved.customStripTags === 'string' ? saved.customStripTags : '',
       activePresetId,
@@ -709,6 +709,16 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     return list.reverse();
   }
 
+  /** 按设置收集前文：楼层正文，或柏宝书压缩剧情 */
+  function collectHistory(ctx, targetIndex) {
+    if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
+    if (settings.historySource === 'baibai' && api.baibaiAvailable()) {
+      const text = api.getBaibaiHistory(targetIndex);
+      if (text) return { floors: [], text };
+    }
+    return { floors: collectHistoryFloors(ctx, targetIndex, settings.contextFloors), text: '' };
+  }
+
   /** 独立 API 为指定楼层生成段评 */
   async function generateForFloor(index, { force = false, quiet = false } = {}) {
     if (!live) return null;
@@ -767,7 +777,8 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     state('正在为第 ' + numeric + ' 楼生成段评');
 
     try {
-      const historyFloors = collectHistoryFloors(ctx, numeric, settings.contextFloors);
+      const hist = collectHistory(ctx, numeric);
+      const historyFloors = hist.floors, historyText = hist.text;
       let worldInfo = '';
       if (settings.includeWorldInfo) {
         const scanTexts = [...historyFloors.map(h => h.text), targetText];
@@ -775,7 +786,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       }
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
 
-      const { messages, prefillText } = prompts.buildApiMessages(settings, { worldInfo, historyFloors, targetText }, ctx);
+      const { messages, prefillText } = prompts.buildApiMessages(settings, { worldInfo, historyFloors, historyText, targetText }, ctx);
       let rawOutput = await api.requestCompletion(channel, messages, { signal: controller.signal });
       if (controller.signal.aborted || !live || capturedEpoch !== epoch) return null;
 
@@ -872,29 +883,36 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   async function previewPromptMessages(draftSettings = null) {
     const ctx = context();
     const useSettings = draftSettings || settingsFor(ctx);
-    const entries = messagesFor(ctx);
-    const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
-    const targetText = latest
-      ? api.cleanStoryText(latest.raw, useSettings, ctx)
-      : '“你以为我真的在意吗？”他把茶杯重重搁在桌上，指尖却微微发白。';
-    const historyFloors = latest ? collectHistoryFloors(ctx, latest.index, useSettings.contextFloors) : [];
-    let worldInfo = '';
-    if (useSettings.includeWorldInfo && latest) {
-      worldInfo = await api.collectActiveWorldInfo(ctx, [...historyFloors.map(h => h.text), targetText]);
+    const saved = settings;
+    settings = useSettings;
+    try {
+      const entries = messagesFor(ctx);
+      const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
+      const targetText = latest
+        ? api.cleanStoryText(latest.raw, useSettings, ctx)
+        : '“你以为我真的在意吗？”他把茶杯重重搁在桌上，指尖却微微发白。';
+      const idx = latest ? latest.index : 0;
+      const hist = collectHistory(ctx, idx);
+      let worldInfo = '';
+      if (useSettings.includeWorldInfo && latest) {
+        worldInfo = await api.collectActiveWorldInfo(ctx, [...hist.floors.map(h => h.text), targetText]);
+      }
+      const notes = [];
+      notes.push('目标楼：' + (latest ? '第 ' + idx + ' 楼' : '无（示例文本）'));
+      if (!useSettings.contextFloors) notes.push('前文：已关闭');
+      else if (hist.text) notes.push('前文：柏宝书剧情摘要');
+      else if (hist.floors.length) notes.push('前文：' + hist.floors.length + ' 楼正文');
+      else notes.push('前文：无可用内容' + (useSettings.historySource === 'baibai' ? '（柏宝书无摘要）' : '（目标楼之前没有正文）'));
+      if (!useSettings.includeWorldInfo) notes.push('世界书：未开启');
+      else notes.push(worldInfo ? '世界书：已附带' : '世界书：开启但没有激活条目');
+      if (useSettings.mode === 'same') {
+        return { mode: 'same', samePrompt: prompts.buildSameResponsePrompt(useSettings), messages: [], notes };
+      }
+      const built = prompts.buildApiMessages(useSettings, { worldInfo, historyFloors: hist.floors, historyText: hist.text, targetText }, ctx);
+      return { mode: useSettings.mode, floor: latest ? latest.index : null, notes, ...built };
+    } finally {
+      settings = saved;
     }
-    if (useSettings.mode === 'same') {
-      return {
-        mode: 'same',
-        samePrompt: prompts.buildSameResponsePrompt(useSettings),
-        messages: [],
-      };
-    }
-    const built = prompts.buildApiMessages(useSettings, { worldInfo, historyFloors, targetText }, ctx);
-    return {
-      mode: useSettings.mode,
-      floor: latest ? latest.index : null,
-      ...built,
-    };
   }
 
   function messageRoot(index) {
@@ -1447,7 +1465,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     }
     if (has('contextFloors')) next.contextFloors = settingNumber(input.contextFloors, 0, 10, base.contextFloors);
     if (has('includeWorldInfo') && typeof input.includeWorldInfo === 'boolean') next.includeWorldInfo = input.includeWorldInfo;
-    if (has('reuseBaibaiJailbreak') && typeof input.reuseBaibaiJailbreak === 'boolean') next.reuseBaibaiJailbreak = input.reuseBaibaiJailbreak;
+    if (has('historySource')) next.historySource = input.historySource === 'baibai' ? 'baibai' : 'floors';
     if (has('reuseBaibaiStripTags') && typeof input.reuseBaibaiStripTags === 'boolean') next.reuseBaibaiStripTags = input.reuseBaibaiStripTags;
     if (has('customStripTags') && typeof input.customStripTags === 'string') next.customStripTags = input.customStripTags;
     if (has('promptPresets')) next.promptPresets = normalizePromptPresets(input.promptPresets);
@@ -1528,6 +1546,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     getApiJob() { return { ...apiJob }; },
     listChannels() { return api.discoverChannels(context()); },
     readBaibaiShared() { return api.readBaibaiShared(context()); },
+    baibaiAvailable() { return api.baibaiAvailable(); },
     testActiveChannel() { return api.testChannel(api.resolveActiveChannel(settingsFor(context()), context())); },
     fetchCustomModels(url, key) { return api.fetchModels(url, key); },
     generateForFloor,

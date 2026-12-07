@@ -25,12 +25,14 @@ function makeDPPrompts({ api }) {
   }
 
   /** 构造本次输入（世界书 -> 前文 -> 本楼目标正文） */
-  function buildInputContent({ worldInfo, historyFloors, targetText }) {
+  function buildInputContent({ worldInfo, historyFloors, historyText, targetText }) {
     const sections = [];
     if (worldInfo && worldInfo.trim()) {
       sections.push('【世界背景参考（仅供理解专有名词，不可剧透未公开设定，严禁在此处选点）】\n' + worldInfo.trim());
     }
-    if (Array.isArray(historyFloors) && historyFloors.length) {
+    if (historyText && historyText.trim()) {
+      sections.push('【前文剧情摘要（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】\n' + historyText.trim());
+    } else if (Array.isArray(historyFloors) && historyFloors.length) {
       const formatted = historyFloors
         .map(item => `--- 前文 第 ${item.floor} 楼（${item.speaker || '角色'}）---\n${item.text}`)
         .join('\n\n');
@@ -44,21 +46,18 @@ function makeDPPrompts({ api }) {
    * 按 settings.promptBlocks 顺序组装发给独立 API 的 messages 数组
    * 返回 { messages, prefillText }
    */
-  function buildApiMessages(settings, { worldInfo = '', historyFloors = [], targetText = '' }, ctx = null) {
+  function buildApiMessages(settings, { worldInfo = '', historyFloors = [], historyText = '', targetText = '' }, ctx = null) {
     const preset = getActivePreset(settings);
     const blocks = Array.isArray(settings?.promptBlocks) && settings.promptBlocks.length
       ? settings.promptBlocks
       : DP_DEFAULT_PROMPT_BLOCKS;
 
-    const shared = api.readBaibaiShared(ctx);
-    const jailbreakText = (preset?.jailbreak && preset.jailbreak.trim())
-      ? preset.jailbreak.trim()
-      : (settings?.reuseBaibaiJailbreak !== false ? shared.jailbreak : '');
+    const jailbreakText = String(preset?.jailbreak || '').trim();
     const coreText = interpolate(
       (preset?.apiPrompt && preset.apiPrompt.trim()) ? preset.apiPrompt : DP_DEFAULT_API_PROMPT,
       settings
     );
-    const inputText = buildInputContent({ worldInfo, historyFloors, targetText });
+    const inputText = buildInputContent({ worldInfo, historyFloors, historyText, targetText });
     const prefillText = String(preset?.prefill || '').trim();
 
     const messages = [];

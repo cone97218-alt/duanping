@@ -75,7 +75,6 @@ function makeDPApi({ win }) {
   function readBaibaiShared(ctx = getContextSafe()) {
     const bb = ctx?.extensionSettings?.baibai_book || {};
     return {
-      jailbreak: typeof bb?.prompts?.jailbreak === 'string' ? bb.prompts.jailbreak.trim() : '',
       customStripTags: Array.isArray(bb?.customStripTags) ? bb.customStripTags.filter(x => typeof x === 'string' && x.trim()) : [],
       excludedWorldNames: Array.isArray(bb?.excludedWorldNames) ? bb.excludedWorldNames.filter(x => typeof x === 'string' && x.trim()) : [],
       excludedWorldInfoPatterns: Array.isArray(bb?.excludedWorldInfoPatterns) ? bb.excludedWorldInfoPatterns.filter(x => typeof x === 'string' && x.trim()) : [],
@@ -116,52 +115,57 @@ function makeDPApi({ win }) {
     return text.replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  /** 柏宝书公开接口：历史剧情压缩文本（楼层之前） */
+  function baibaiAvailable() {
+    return typeof win.STBaiBaiBook?.getHistory === 'function';
+  }
+  function getBaibaiHistory(beforeIndex) {
+    try {
+      const bb = win.STBaiBaiBook;
+      if (!bb || typeof bb.getHistory !== 'function') return '';
+      const h = bb.getHistory({ before: Math.max(0, Number(beforeIndex) || 0) });
+      return String(h?.relativeText || h?.text || '').trim();
+    } catch (_) { return ''; }
+  }
+
   /** 按需收集当前激活的世界书条目（自动复用柏宝书的排除规则） */
   async function collectActiveWorldInfo(ctx, scanTexts) {
     if (!ctx) return '';
     try {
       const shared = readBaibaiShared(ctx);
       const excludedBooks = new Set(shared.excludedWorldNames.map(s => s.toLowerCase()));
-      const compiledPatterns = shared.excludedWorldInfoPatterns.map(pat => {
-        try { return new RegExp(pat, 'i'); }
-        catch (_) { return pat.toLowerCase(); }
+      const compiled = shared.excludedWorldInfoPatterns.map(pat => {
+        try { return new RegExp(pat, 'i'); } catch (_) { return pat.toLowerCase(); }
       });
-
-      const isExcludedEntry = (entry) => {
+      const excluded = entry => {
         const book = String(entry?.world || entry?.book || '').toLowerCase();
         if (book && excludedBooks.has(book)) return true;
         const comment = String(entry?.comment || entry?.name || '');
         if (!comment) return false;
-        return compiledPatterns.some(rule => rule instanceof RegExp ? rule.test(comment) : comment.toLowerCase().includes(rule));
+        return compiled.some(rule => rule instanceof RegExp ? rule.test(comment) : comment.toLowerCase().includes(rule));
       };
+      // ST 的扫描文本按「最新在前」排列
+      const chatArg = scanTexts.slice().reverse();
+      const mod = await win.Function('p', 'return import(new URL(p, location.href).href)')('/scripts/world-info.js');
 
-      // 优先使用 ST 提供的 worldInfo 接口
-      let entries = [];
-      if (typeof ctx.getWorldInfoPrompt === 'function') {
-        const wi = await ctx.getWorldInfoPrompt(scanTexts, 4096, true);
-        if (typeof wi === 'string' && wi.trim()) return wi.trim().slice(0, 6000);
-        if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
-      }
-      if (!entries.length && typeof win.Function === 'function') {
+      if (typeof mod?.checkWorldInfo === 'function') {
         try {
-          const mod = await win.Function('p', 'return import(new URL(p, location.href).href)')('/scripts/world-info.js');
-          if (typeof mod?.getWorldInfoPrompt === 'function') {
-            const wi = await mod.getWorldInfoPrompt(scanTexts, 4096, true);
-            if (Array.isArray(wi?.activatedEntries)) entries = wi.activatedEntries;
-            else if (typeof wi?.worldInfoString === 'string' && wi.worldInfoString.trim()) {
-              return wi.worldInfoString.trim().slice(0, 6000);
-            }
-          }
+          const res = await mod.checkWorldInfo(chatArg, 100000, true);
+          const set = res?.allActivatedEntries;
+          const entries = set ? Array.from(set instanceof Map ? set.values() : set) : [];
+          const kept = entries
+            .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !excluded(e))
+            .map(e => (e.comment ? '[' + e.comment + '] ' + e.content.trim() : e.content.trim()));
+          if (kept.length) return kept.join('\n\n').slice(0, 8000);
         } catch (_) {}
       }
-
-      const kept = entries
-        .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !isExcludedEntry(e))
-        .map(e => (e.comment ? `[${e.comment}] ${e.content.trim()}` : e.content.trim()));
-      return kept.join('\n\n').slice(0, 6000);
-    } catch (_) {
-      return '';
-    }
+      if (typeof mod?.getWorldInfoPrompt === 'function') {
+        const wi = await mod.getWorldInfoPrompt(chatArg, 100000, true);
+        const text = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
+        if (text) return text.slice(0, 8000);
+      }
+    } catch (_) {}
+    return '';
   }
 
   function extractContent(data) {
@@ -344,6 +348,8 @@ function makeDPApi({ win }) {
     readBaibaiShared,
     cleanStoryText,
     collectActiveWorldInfo,
+    baibaiAvailable,
+    getBaibaiHistory,
     resolveActiveChannel,
     requestCompletion,
     testChannel,

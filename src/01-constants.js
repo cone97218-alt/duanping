@@ -97,7 +97,7 @@ const DP_DEFAULTS = Object.freeze({
   }),
   contextFloors: 2,
   includeWorldInfo: false,
-  reuseBaibaiJailbreak: true,
+  historySource: 'floors',
   reuseBaibaiStripTags: true,
   customStripTags: '',
   activePresetId: 'builtin-jinjiang',
