@@ -907,7 +907,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       if (!useSettings.includeWorldInfo) notes.push('世界书：未开启');
       else notes.push(worldInfo ? '世界书：已附带' : '世界书：开启但没有激活条目');
       if (useSettings.mode === 'same') {
-        return { mode: 'same', samePrompt: prompts.buildSameResponsePrompt(useSettings), messages: [], notes };
+        return { mode: 'same', samePrompt: prompts.buildSameResponsePrompt(useSettings, ctx), messages: [], notes };
       }
       const built = prompts.buildApiMessages(useSettings, { worldInfo, historyFloors: hist.floors, historyText: hist.text, targetText }, ctx);
       return { mode: useSettings.mode, floor: latest ? latest.index : null, notes, ...built };
@@ -1267,7 +1267,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     mainGenerating = true;
     if (settings.mode === 'same' && active.chatId) {
       const current = active;
-      ctx.setExtensionPrompt(PROMPT_KEY, prompts.buildSameResponsePrompt(active.options), 1, 0, false, 0,
+      ctx.setExtensionPrompt(PROMPT_KEY, prompts.buildSameResponsePrompt(active.options, ctx), 1, 0, false, 0,
         () => live && active === current && identity(context()) === current.chatId);
       active.injected = true;
       state('段评要求已加入本次正文');

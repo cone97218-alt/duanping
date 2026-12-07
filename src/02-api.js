@@ -128,6 +128,105 @@ function makeDPApi({ win }) {
     } catch (_) { return ''; }
   }
 
+  /** 解析 {{random:...}} / {{random::...}} / {{pick:...}} / {{pick::...}} 宏（支持嵌套与转义逗号） */
+  function resolveRandomMacros(input) {
+    let text = String(input == null ? '' : input);
+    if (!text || !/\{\{\s*(?:random|pick)\s*:/i.test(text)) return text;
+
+    function splitTopLevel(str, sep) {
+      const parts = [];
+      let cur = '';
+      let depth = 0;
+      for (let i = 0; i < str.length; i++) {
+        if (str[i] === '{' && str[i + 1] === '{') {
+          depth++;
+          cur += '{{';
+          i++;
+          continue;
+        }
+        if (str[i] === '}' && str[i + 1] === '}' && depth > 0) {
+          depth--;
+          cur += '}}';
+          i++;
+          continue;
+        }
+        if (depth === 0) {
+          if (sep === ',' && str[i] === '\\' && str[i + 1] === ',') {
+            cur += ',';
+            i++;
+            continue;
+          }
+          if (sep === '::' && str[i] === '\\' && str[i + 1] === ':' && str[i + 2] === ':') {
+            cur += '::';
+            i += 2;
+            continue;
+          }
+          if (sep === ',' && str[i] === ',') {
+            parts.push(cur.trim());
+            cur = '';
+            continue;
+          }
+          if (sep === '::' && str[i] === ':' && str[i + 1] === ':') {
+            parts.push(cur.trim());
+            cur = '';
+            i++;
+            continue;
+          }
+        }
+        cur += str[i];
+      }
+      parts.push(cur.trim());
+      return parts;
+    }
+
+    for (let pass = 0; pass < 16; pass++) {
+      let changed = false;
+      let out = '';
+      let i = 0;
+      while (i < text.length) {
+        if (text[i] === '{' && text[i + 1] === '{') {
+          let depth = 1;
+          let j = i + 2;
+          while (j < text.length - 1 && depth > 0) {
+            if (text[j] === '{' && text[j + 1] === '{') { depth++; j += 2; }
+            else if (text[j] === '}' && text[j + 1] === '}') { depth--; if (depth === 0) break; j += 2; }
+            else { j++; }
+          }
+          if (depth === 0) {
+            const inner = text.slice(i + 2, j);
+            const m = /^\s*(?:random|pick)\s*(::|:)([\s\S]*)$/i.exec(inner);
+            if (m) {
+              const sep = m[1] === '::' ? '::' : ',';
+              const options = splitTopLevel(m[2], sep);
+              const picked = options.length ? options[Math.floor(Math.random() * options.length)] : '';
+              out += picked;
+              i = j + 2;
+              changed = true;
+              continue;
+            }
+          }
+        }
+        out += text[i];
+        i++;
+      }
+      text = out;
+      if (!changed || !/\{\{\s*(?:random|pick)\s*:/i.test(text)) break;
+    }
+    return text;
+  }
+
+  /** 解析提示词与世界书中的 ST 宏（优先完整解析 Random/Pick，再交由酒馆 substituteParams 处理其余宏） */
+  function resolveMacros(input, ctx = getContextSafe()) {
+    let text = String(input == null ? '' : input);
+    if (!text) return '';
+    text = resolveRandomMacros(text);
+    if (typeof ctx?.substituteParams === 'function') {
+      try { text = String(ctx.substituteParams(text)); } catch (_) {}
+    }
+    text = resolveRandomMacros(text);
+    return text;
+  }
+
   /** 按需收集当前激活的世界书条目（自动复用柏宝书的排除规则） */
   async function collectActiveWorldInfo(ctx, scanTexts) {
     if (!ctx) return '';
@@ -169,7 +268,7 @@ function makeDPApi({ win }) {
             })
             .map(item => item.e)
             .map(e => (e.comment ? '[' + e.comment + '] ' + e.content.trim() : e.content.trim()));
-          if (kept.length) return kept.join('\n\n').slice(0, 8000);
+          if (kept.length) return resolveMacros(kept.join('\n\n'), ctx).slice(0, 8000);
         } catch (_) {}
       }
       if (typeof mod?.getWorldInfoPrompt === 'function') {
@@ -180,7 +279,7 @@ function makeDPApi({ win }) {
           : '';
         const base = String(wi?.worldInfoString || ((wi?.worldInfoBefore || '') + '\n' + (wi?.worldInfoAfter || ''))).trim();
         const text = (base + (depthText ? '\n' + depthText : '')).trim();
-        if (text) return text.slice(0, 8000);
+        if (text) return resolveMacros(text, ctx).slice(0, 8000);
       }
     } catch (_) {}
     return '';
@@ -366,6 +465,7 @@ function makeDPApi({ win }) {
     readBaibaiShared,
     cleanStoryText,
     collectActiveWorldInfo,
+    resolveMacros,
     baibaiAvailable,
     getBaibaiHistory,
     resolveActiveChannel,

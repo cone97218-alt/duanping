@@ -18,10 +18,10 @@ function makeDPPrompts({ api }) {
   }
 
   /** 同次回复模式使用的提示词 */
-  function buildSameResponsePrompt(settings) {
+  function buildSameResponsePrompt(settings, ctx = null) {
     const preset = getActivePreset(settings);
     const tpl = (preset?.samePrompt && preset.samePrompt.trim()) ? preset.samePrompt : DP_DEFAULT_SAME_PROMPT;
-    return interpolate(tpl, settings);
+    return api.resolveMacros(interpolate(tpl, settings), ctx);
   }
 
   /** 构造本次输入（世界书 -> 前文 -> 本楼目标正文） */
@@ -52,13 +52,16 @@ function makeDPPrompts({ api }) {
       ? settings.promptBlocks
       : DP_DEFAULT_PROMPT_BLOCKS;
 
-    const jailbreakText = String(preset?.jailbreak || '').trim();
-    const coreText = interpolate(
-      (preset?.apiPrompt && preset.apiPrompt.trim()) ? preset.apiPrompt : DP_DEFAULT_API_PROMPT,
-      settings
+    const jailbreakText = api.resolveMacros(String(preset?.jailbreak || '').trim(), ctx);
+    const coreText = api.resolveMacros(
+      interpolate(
+        (preset?.apiPrompt && preset.apiPrompt.trim()) ? preset.apiPrompt : DP_DEFAULT_API_PROMPT,
+        settings
+      ),
+      ctx
     );
     const inputText = buildInputContent({ worldInfo, historyFloors, historyText, targetText });
-    const prefillText = String(preset?.prefill || '').trim();
+    const prefillText = api.resolveMacros(String(preset?.prefill || '').trim(), ctx);
 
     const messages = [];
     let appliedPrefill = '';
