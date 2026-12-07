@@ -709,12 +709,47 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     return list.reverse();
   }
 
-  /** 按设置收集前文：楼层正文，或柏宝书压缩剧情 */
+  /** 收集 [fromIndex, targetIndex) 范围内已清洗的楼层原文（最多 maxCount 条，取最新） */
+  function collectFloorRange(ctx, fromIndex, targetIndex, maxCount = 10) {
+    const start = Math.max(0, Number(fromIndex) || 0);
+    const list = [];
+    for (let i = targetIndex - 1; i >= start && list.length < maxCount; i--) {
+      const msg = ctx.chat[i];
+      if (!msg || msg.is_system) continue;
+      const cleaned = api.cleanStoryText(msg.mes, settings, ctx);
+      if (!cleaned) continue;
+      list.push({ floor: i, speaker: msg.name || (msg.is_user ? '用户' : '角色'), text: cleaned });
+    }
+    return list.reverse();
+  }
+
+  /** 按设置收集前文：楼层正文，或柏宝书全量摘要 + 尾部未摘要楼层原文补齐 */
   function collectHistory(ctx, targetIndex) {
-    // 柏宝书摘要：目标楼之前全部用摘要，不再附带前文正文，楼数设置不生效
     if (settings.historySource === 'baibai' && api.baibaiAvailable()) {
-      const text = api.getBaibaiHistory(targetIndex);
-      if (text) return { floors: [], text };
+      const bb = api.getBaibaiHistory(targetIndex);
+      if (bb.text) {
+        let tailFloors = [];
+        if (bb.lastCoveredFloor >= 0 && bb.lastCoveredFloor < targetIndex - 1) {
+          // 补齐最后一条摘要之后到目标楼之间的所有未摘要楼层
+          tailFloors = collectFloorRange(ctx, bb.lastCoveredFloor + 1, targetIndex, 10);
+        } else if (bb.missingAiFloors.length) {
+          // 若节点未暴露结束楼号，仅补目标楼之前末尾连续未摘要的 AI 楼层及期间消息
+          const missingSet = new Set(bb.missingAiFloors);
+          let tailStart = targetIndex;
+          for (let i = targetIndex - 1; i >= 0; i--) {
+            const msg = ctx.chat[i];
+            if (!msg || msg.is_system) continue;
+            if (!msg.is_user) {
+              if (missingSet.has(i)) tailStart = i;
+              else break;
+            } else if (tailStart < targetIndex) {
+              tailStart = i;
+            }
+          }
+          if (tailStart < targetIndex) tailFloors = collectFloorRange(ctx, tailStart, targetIndex, 10);
+        }
+        return { floors: tailFloors, text: bb.text };
+      }
     }
     if (!settings.contextFloors || settings.contextFloors <= 0) return { floors: [], text: '' };
     return { floors: collectHistoryFloors(ctx, targetIndex, settings.contextFloors), text: '' };
@@ -900,7 +935,8 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       }
       const notes = [];
       notes.push('目标楼：' + (latest ? '第 ' + idx + ' 楼' : '无（示例文本）'));
-      if (hist.text) notes.push('前文：柏宝书剧情摘要');
+      if (hist.text && hist.floors.length) notes.push('前文：柏宝书摘要 + 近期 ' + hist.floors.length + ' 楼原文');
+      else if (hist.text) notes.push('前文：柏宝书全部摘要');
       else if (hist.floors.length) notes.push('前文：' + hist.floors.length + ' 楼正文');
       else if (!useSettings.contextFloors && useSettings.historySource !== 'baibai') notes.push('前文：已关闭');
       else notes.push('前文：无可用内容' + (useSettings.historySource === 'baibai' ? '（柏宝书无摘要）' : '（目标楼之前没有正文）'));

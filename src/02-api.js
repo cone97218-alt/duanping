@@ -115,17 +115,33 @@ function makeDPApi({ win }) {
     return text.replace(/\n{3,}/g, '\n\n').trim();
   }
 
-  /** 柏宝书公开接口：历史剧情压缩文本（楼层之前） */
+  /** 柏宝书公开接口：历史剧情压缩文本（楼层之前）及覆盖信息 */
   function baibaiAvailable() {
     return typeof win.STBaiBaiBook?.getHistory === 'function';
   }
   function getBaibaiHistory(beforeIndex) {
     try {
       const bb = win.STBaiBaiBook;
-      if (!bb || typeof bb.getHistory !== 'function') return '';
-      const h = bb.getHistory({ before: Math.max(0, Number(beforeIndex) || 0) });
-      return String(h?.relativeText || h?.text || '').trim();
-    } catch (_) { return ''; }
+      if (!bb || typeof bb.getHistory !== 'function') return { text: '', lastCoveredFloor: -1, missingAiFloors: [] };
+      const limit = Math.max(0, Number(beforeIndex) || 0);
+      const h = bb.getHistory({ before: limit });
+      const text = String(h?.relativeText || h?.text || '').trim();
+      const missingAiFloors = Array.isArray(h?.coverage?.missingAiFloors)
+        ? h.coverage.missingAiFloors.filter(n => Number.isInteger(n) && n >= 0 && n < limit).sort((a, b) => a - b)
+        : [];
+      let lastCoveredFloor = -1;
+      if (Array.isArray(h?.nodes)) {
+        for (const n of h.nodes) {
+          if (!n || typeof n !== 'object') continue;
+          const cand = [n.to, n.endFloor, n.endMesId, n.end, n.floor, n.mesid, Array.isArray(n.range) ? n.range[1] : null]
+            .find(v => Number.isInteger(v) && v >= 0 && v < limit);
+          if (cand !== undefined && cand > lastCoveredFloor) lastCoveredFloor = cand;
+        }
+      }
+      return { text, lastCoveredFloor, missingAiFloors };
+    } catch (_) {
+      return { text: '', lastCoveredFloor: -1, missingAiFloors: [] };
+    }
   }
 
   /** 解析 {{random:...}} / {{random::...}} / {{pick:...}} / {{pick::...}} 宏（支持嵌套与转义逗号） */
@@ -253,6 +269,7 @@ function makeDPApi({ win }) {
           const set = res?.allActivatedEntries;
           const entries = set ? Array.from(set instanceof Map ? set.values() : set) : [];
           // 排序：角色前 → 角色后 → 其他位置 → @D 深度条目（深度大的在前，D0 排最后）
+          // 同位置/同深度内按 order 升序（数字小的在前，数字大的在后，与 ST 原生组装顺序一致）
           const rank = e => (e.position === 0 ? 0 : e.position === 1 ? 1 : e.position === 4 ? 3 : 2);
           const kept = entries
             .filter(e => e && !e.disable && typeof e.content === 'string' && e.content.trim() && !excluded(e))
@@ -264,6 +281,8 @@ function makeDPApi({ win }) {
                 const dx = Number(x.e.depth) || 0, dy = Number(y.e.depth) || 0;
                 if (dx !== dy) return dy - dx;
               }
+              const ox = Number(x.e.order) || 0, oy = Number(y.e.order) || 0;
+              if (ox !== oy) return ox - oy;
               return x.i - y.i;
             })
             .map(item => item.e)

@@ -32,11 +32,15 @@ function makeDPPrompts({ api }) {
     }
     if (historyText && historyText.trim()) {
       sections.push('【前文剧情摘要（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】\n' + historyText.trim());
-    } else if (Array.isArray(historyFloors) && historyFloors.length) {
+    }
+    if (Array.isArray(historyFloors) && historyFloors.length) {
       const formatted = historyFloors
         .map(item => `--- 前文 第 ${item.floor} 楼（${item.speaker || '角色'}）---\n${item.text}`)
         .join('\n\n');
-      sections.push('【前文已公开正文（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】\n' + formatted);
+      const heading = historyText && historyText.trim()
+        ? '【近期未摘要前文（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】'
+        : '【前文已公开正文（仅用于读者记忆呼应，严禁在此处选点或截取 quote）】';
+      sections.push(heading + '\n' + formatted);
     }
     sections.push('【本楼目标正文（请严格仅针对以下内容选点并输出段评 JSON）】\n' + String(targetText || '').trim());
     return sections.join('\n\n');

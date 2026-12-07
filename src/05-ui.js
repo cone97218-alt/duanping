@@ -1170,15 +1170,21 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       const o = node('option', '', t); o.value = v; srcSelect.append(o);
     }
     srcSelect.value = prefs.historySource === 'baibai' ? 'baibai' : 'floors';
-    const syncSrc = () => { const bb = srcSelect.value === 'baibai'; ctxInput.disabled = bb; gi.setHint(bb ? '柏宝书摘要' : '前文 ' + ctxInput.value + ' 楼'); };
+    const ctxRow = settingRow('前文楼数', ctxInput);
+    const syncSrc = () => {
+      const bb = srcSelect.value === 'baibai';
+      ctxRow.hidden = bb;
+      gi.setHint(bb ? '柏宝书摘要' : '前文 ' + ctxInput.value + ' 楼');
+      queueGeometry();
+    };
     srcSelect.addEventListener('change', syncSrc);
     const wiInput = node('input'); wiInput.type = 'checkbox'; wiInput.checked = prefs.includeWorldInfo === true;
     const bbStripInput = node('input'); bbStripInput.type = 'checkbox'; bbStripInput.checked = prefs.reuseBaibaiStripTags !== false;
     const stripInput = node('input'); stripInput.type = 'text'; stripInput.placeholder = 'status, snow'; stripInput.value = prefs.customStripTags || '';
     gi.body.append(
-      settingRow('前文来源', srcSelect), settingRow('前文楼数', ctxInput), settingRow('附带世界书', wiInput),
+      settingRow('前文来源', srcSelect), ctxRow, settingRow('附带世界书', wiInput),
       settingRow('柏宝书清洗', bbStripInput), settingRow('额外清洗', stripInput),
-      node('p', 'rdpc-help', '选柏宝书摘要时，目标楼之前全部发摘要，只带目标楼正文，楼数不生效；无摘要时退回楼层正文。世界书条目按角色前、角色后、@D 深度排列，D0 在最后，并沿用柏宝书的排除规则。清洗标签用逗号分隔。'));
+      node('p', 'rdpc-help', '选柏宝书摘要时默认发送目标楼之前的全部摘要，尾部尚未摘要的楼层自动补原文；无摘要时退回楼层正文。世界书按角色前、角色后、@D 深度升序排列，D0 在最后。'));
     syncSrc();
 
     // 文本
