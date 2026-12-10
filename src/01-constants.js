@@ -1,7 +1,7 @@
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
 const DP_META = Object.freeze({
   NAME: '段评',
-  VERSION: '2.3.0',
+  VERSION: '2.4.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
   BUILD_HASH: '__BUILD_HASH__',

@@ -1,13 +1,13 @@
-/* 段评 v2.3.0 (327fcc9948bd) — Built at 2026-12-10T05:57:13.885Z */
+/* 段评 v2.4.0 (9f08a43dc641) — Built at 2026-12-10T06:06:59.461Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
 const DP_META = Object.freeze({
   NAME: '段评',
-  VERSION: '2.3.0',
+  VERSION: '2.4.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: '327fcc9948bd',
+  BUILD_HASH: '9f08a43dc641',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -3235,15 +3235,42 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     return record;
   }
 
-  async function change(record, saver, mutate, rollback) {
-    if (pendingRecords.has(record) || disposed) return false; pendingRecords.add(record); mutate();
-    if (activeRecord === record) renderComments(record, saver);
+  async function change(record, saver, mutate, rollback, { keepDom = false } = {}) {
+    if (pendingRecords.has(record) || disposed) return false;
+    pendingRecords.add(record); mutate();
+    // keepDom=true 时只更新局部控件（点赞/点踩），不整块重绘评论列表
+    if (!keepDom && activeRecord === record) renderComments(record, saver);
+    let savedOk = false;
     try {
       const saved = await saver();
       if (saved === false) { rollback(); if (activeRecord === record) close(); notice('正文或聊天已变化，请重新打开这一段', true); return false; }
+      savedOk = true;
       return true;
     } catch (_) { rollback(); notice('评论未能保存，请稍后重试', true); return false; }
-    finally { pendingRecords.delete(record); if (!disposed && activeRecord === record) renderComments(record, saver); }
+    finally {
+      pendingRecords.delete(record);
+      // 失败回滚后重绘一次，恢复旧状态；成功时保留已绘制的界面，避免二次重绘
+      if (!savedOk && activeRecord === record) renderComments(record, saver);
+      if (sendButton && commentInput && activeRecord === record) sendButton.disabled = pendingRecords.has(record) || !commentInput.value.trim();
+    }
+  }
+
+  /** 只刷新一组按钮的选中态与计数，避免整块列表 replaceChildren 造成的闪烁 */
+  function syncVoteButtons(container, item) {
+    if (!container) return;
+    container.querySelectorAll('.rdpc-vote').forEach(button => {
+      const up = button.dataset.vote === 'up';
+      const selected = up ? item.liked : item.disliked;
+      const count = up ? number(item.likes) : number(item.downvotes);
+      button.setAttribute('aria-pressed', String(Boolean(selected)));
+      let counter = button.querySelector('.rdpc-vote-count');
+      if (up || count > 0) {
+        if (!counter) { counter = node('span', 'rdpc-vote-count'); button.append(counter); }
+        if (counter.textContent !== String(count)) counter.textContent = String(count);
+      } else if (counter) {
+        counter.remove();
+      }
+    });
   }
 
   function voteButton(record, saver, item, direction) {
@@ -3253,12 +3280,14 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     if (up || count > 0) button.append(node('span', 'rdpc-vote-count', count));
     button.addEventListener('click', async () => {
       const before = { likes: number(item.likes), downvotes: number(item.downvotes), liked: Boolean(item.liked), disliked: Boolean(item.disliked), vote: item.vote };
+      const row = button.parentElement;
       const ok = await change(record, saver, () => {
         const wasSelected = up ? before.liked : before.disliked;
         item.likes = Math.max(0, before.likes - (before.liked ? 1 : 0)); item.downvotes = Math.max(0, before.downvotes - (before.disliked ? 1 : 0));
         item.liked = up && !wasSelected; item.disliked = !up && !wasSelected;
         if (item.liked) item.likes++; if (item.disliked) item.downvotes++; item.vote = item.liked ? 1 : item.disliked ? -1 : 0;
-      }, () => Object.assign(item, before));
+        syncVoteButtons(row, item);
+      }, () => { Object.assign(item, before); syncVoteButtons(row, item); }, { keepDom: true });
       if (ok) live.textContent = item.liked ? '已点赞' : item.disliked ? '已踩' : '已取消评价';
     });
     return button;
