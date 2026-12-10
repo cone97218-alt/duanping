@@ -26,6 +26,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   let settingsRevision = 0;
 
   let apiAbort = null;
+  let floorsTimer = 0;
   let lastAutoTriggeredKey = '';
   let apiJob = {
     running: false,
@@ -637,6 +638,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
             paragraphs: keepOwnComments(generated, previous),
           };
           store.records[snapshot.key] = record;
+          notifyFloorsChanged();
           if (!quiet || generation) {
             latestReceipt = { key: snapshot.key, chatId: snapshot.chatId, receipt, located: null };
             state(receiptText(receipt));
@@ -855,6 +857,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       };
       store.records[snap.key] = record;
       latestReceipt = { key: snap.key, chatId: snap.chatId, receipt, located: null };
+      notifyFloorsChanged();
 
       apiJob.running = false;
       apiJob.error = '';
@@ -898,6 +901,68 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       });
   }
 
+  /** 对外只读快照：当前聊天全部楼层的段评状态（供其它插件查询/标识） */
+  function floorsSnapshot() {
+    if (!live) return { chatId: null, floors: [] };
+    const ctx = context();
+    const store = storeFor(ctx, false);
+    const floors = messagesFor(ctx).map(entry => {
+      const snap = snapshotFor(ctx, entry);
+      const record = store?.records?.[snap.key];
+      const paragraphs = Array.isArray(record?.paragraphs) ? record.paragraphs : [];
+      let commentCount = 0, heat = 0;
+      for (const paragraph of paragraphs) {
+        commentCount += Array.isArray(paragraph.comments) ? paragraph.comments.length : 0;
+        heat += Number(paragraph.heat) || 0;
+      }
+      return {
+        index: entry.index,
+        role: entry.message.is_user ? 'user' : entry.message.is_system ? 'system' : 'assistant',
+        hasComments: paragraphs.length > 0,
+        paragraphCount: paragraphs.length,
+        commentCount,
+        heat,
+        mode: typeof record?.mode === 'string' ? record.mode : '',
+        createdAt: Number(record?.createdAt) || 0,
+      };
+    });
+    return { chatId: identity(ctx), floors };
+  }
+
+  function listFloors() {
+    return floorsSnapshot().floors;
+  }
+
+  function getFloorInfo(index) {
+    const numeric = Number(index);
+    if (!Number.isInteger(numeric)) return null;
+    return floorsSnapshot().floors.find(item => item.index === numeric) || null;
+  }
+
+  function onFloorsChanged(callback) {
+    if (typeof callback !== 'function') return () => {};
+    const handler = event => {
+      try { callback(event?.detail || { chatId: null, floors: [] }); } catch (_) {}
+    };
+    win.addEventListener('duanping:floors-changed', handler);
+    return () => win.removeEventListener('duanping:floors-changed', handler);
+  }
+
+  /** 广播段评状态变化：供设置面板以外的插件刷新标识 */
+  function notifyFloorsChanged(immediate = false) {
+    if (!live) return;
+    if (floorsTimer) win.clearTimeout(floorsTimer);
+    const dispatch = () => {
+      floorsTimer = 0;
+      if (!live) return;
+      let detail;
+      try { detail = floorsSnapshot(); } catch (_) { return; }
+      try { win.dispatchEvent(new win.CustomEvent('duanping:floors-changed', { detail })); } catch (_) {}
+    };
+    if (immediate) dispatch();
+    else floorsTimer = win.setTimeout(dispatch, 30);
+  }
+
   async function generateLatest({ force = true } = {}) {
     const ctx = refreshChat();
     const entries = messagesFor(ctx);
@@ -927,6 +992,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       return false;
     }
     delete store.records[snap.key];
+    notifyFloorsChanged();
     await enqueueMetadataSave(snap.chatId);
     scheduleRender();
     state('已清空第 ' + index + ' 楼段评');
@@ -1467,6 +1533,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const c = refreshChat();
       if (consumeAll(c, { quiet: true })) enqueueMetadataSave(identity(c)).catch(error => notify(error.message, true));
       attachObserver(); scheduleRender();
+      notifyFloorsChanged(true);
     });
     ['MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED'].forEach(name => listen(name, invalidateView));
     listen('MORE_MESSAGES_LOADED', scheduleRender);
@@ -1483,6 +1550,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     ensureMenuEntry();
     attachObserver(); render();
     state('段评已就绪');
+    notifyFloorsChanged(true);
   }
 
   function destroy() {
@@ -1491,6 +1559,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     if (renderTimer) win.clearTimeout(renderTimer);
     if (finishTimer) win.clearTimeout(finishTimer);
     if (autoApiTimer) win.clearTimeout(autoApiTimer);
+    if (floorsTimer) win.clearTimeout(floorsTimer);
     if (observer) observer.disconnect();
     removers.splice(0).forEach(remove => { try { remove(); } catch (_) {} });
     eraseMarkers();
@@ -1602,6 +1671,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
   return {
     start, destroy,
+    isLive() { return live; },
     getSettings() { settings = settingsFor(context()); return copySettings(settings); },
     setSettings,
     refreshMarkers() { updateMarkerSize(); scheduleRender(); },
@@ -1614,6 +1684,11 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     fetchCustomModels(url, key) { return api.fetchModels(url, key); },
     generateForFloor,
     listAiFloors,
+    listFloors,
+    getFloorInfo,
+    getFloorsSnapshot: floorsSnapshot,
+    notifyFloorsChanged,
+    onFloorsChanged,
     generateLatest,
     retryLastGeneration,
     stopGeneration,

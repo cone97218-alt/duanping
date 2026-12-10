@@ -85,6 +85,49 @@ function bootDuanping() {
   frame.addEventListener('pagehide', onPageHide);
   frame.addEventListener('unload', onUnload);
 
+  // ===== 对外只读接口：供其它插件查询 / 标识哪些楼层已有段评 =====
+  const runtimeCore = () => host[DP_META.RUNTIME_KEY]?.core || null;
+  const publicApi = {
+    version: DP_META.VERSION,
+    eventName: 'duanping:floors-changed',
+    get buildHash() { return host[DP_META.RUNTIME_KEY]?.buildHash || DP_META.BUILD_HASH; },
+    get ready() { return Boolean(runtimeCore()?.isLive?.()); },
+    /** 当前聊天全部楼层的段评状态：{ chatId, floors: [...] } */
+    getSnapshot() {
+      const core = runtimeCore();
+      return core?.getFloorsSnapshot?.() || { chatId: null, floors: [] };
+    },
+    /** 楼层数组，字段：index / role / hasComments / paragraphCount / commentCount / heat / mode / createdAt */
+    listFloors() {
+      return runtimeCore()?.listFloors?.() || [];
+    },
+    /** 单层详情，没有该楼层时返回 null */
+    getFloor(index) {
+      return runtimeCore()?.getFloorInfo?.(index) || null;
+    },
+    /** 该楼层是否已有段评（index 即消息 mesid / 头像旁 #编号） */
+    hasComments(index) {
+      const info = runtimeCore()?.getFloorInfo?.(index);
+      return Boolean(info && info.hasComments);
+    },
+    /** 所有已有段评的楼层号 */
+    floorsWithComments() {
+      return (runtimeCore()?.listFloors?.() || []).filter(item => item.hasComments).map(item => item.index);
+    },
+    /** 订阅变化；回调参数同 getSnapshot()。返回取消订阅函数 */
+    onFloorsChanged(callback) {
+      return runtimeCore()?.onFloorsChanged?.(callback) || (() => {});
+    },
+    /** 立即重算并广播一次，返回最新快照 */
+    refresh() {
+      runtimeCore()?.notifyFloorsChanged?.(true);
+      return publicApi.getSnapshot();
+    },
+  };
+  try { host.__DUANPING__ = publicApi; } catch (_) {}
+  try { if (frame !== host) frame.__DUANPING__ = publicApi; } catch (_) {}
+  try { host.dispatchEvent(new host.CustomEvent('duanping:ready', { detail: publicApi })); } catch (_) {}
+
   try {
     const owner = frame.frameElement;
     if (owner && frame !== host) {
