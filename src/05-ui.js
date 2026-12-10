@@ -996,7 +996,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     const floorRefreshBtn = node('button', 'rdpc-mini-btn', '刷新');
     floorRefreshBtn.type = 'button';
     floorRow.append(floorLabel, floorSelect, floorGenBtn, floorRefreshBtn);
-    const floorHint = node('p', 'rdpc-floor-hint', '可选任意角色楼层（含历史楼层），#N 为消息头像旁的编号，✓ 表示该楼已有段评。这里生成不依赖消息「更多」菜单。');
+    const floorHint = node('p', 'rdpc-floor-hint', '可选任意角色楼层（含历史楼层与被隐藏的楼层），#N 为消息头像旁的编号，✓ 表示该楼已有段评。这里生成不依赖消息「更多」菜单。');
 
     statusCard.append(statusTextEl, statusBarEl, floorRow, floorHint, rawBox);
     scroll.append(statusCard);
@@ -1020,7 +1020,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
         const opt = node('option');
         opt.value = String(f.index);
         const preview = (f.preview || f.name || '').slice(0, 24);
-        opt.textContent = '#' + f.index + (f.hasRecord ? ' ✓' : '') + (preview ? ' · ' + preview : '');
+        opt.textContent = '#' + f.index + (f.hidden ? ' [隐藏]' : '') + (f.hasRecord ? ' ✓' : '') + (preview ? ' · ' + preview : '');
         floorSelect.append(opt);
       }
       floorSelect.value = floors.some(f => String(f.index) === previous)

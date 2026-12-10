@@ -1,13 +1,13 @@
-/* 段评 v2.2.0 (fe9d42f26df3) — Built at 2026-12-10T05:52:32.546Z */
+/* 段评 v2.3.0 (327fcc9948bd) — Built at 2026-12-10T05:57:13.885Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
 const DP_META = Object.freeze({
   NAME: '段评',
-  VERSION: '2.2.0',
+  VERSION: '2.3.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: 'fe9d42f26df3',
+  BUILD_HASH: '327fcc9948bd',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -767,6 +767,25 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   const shortText = (value, max) => normal(typeof value === 'string' ? value : '').slice(0, max);
   const clamp = (value, min, max, fallback) => Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.round(Number(value)))) : fallback;
 
+  /**
+   * 是否为「角色正文楼层」。
+   * SillyTavern 的「隐藏消息」只是把 message.is_system 置为 true，正文仍是角色正文；
+   * 真正的系统提示（帮助、/sys、旁白等）带有系统头像、系统名或 extra.type，需要排除。
+   */
+  function isNarrativeMessage(message) {
+    if (!message || message.is_user) return false;
+    if (message.extra?.type) return false;
+    if (!message.is_system) return true;
+    if (message.force_avatar) return false;
+    if (message.name === 'SillyTavern System') return false;
+    return true;
+  }
+
+  /** 真正的系统消息（非角色正文，也不是被隐藏的角色楼层） */
+  function isTrueSystemMessage(message) {
+    return Boolean(message?.is_system) && !isNarrativeMessage(message);
+  }
+
   function hexColor(value, fallback) {
     if (typeof value !== 'string') return fallback;
     const color = value.trim().toLowerCase();
@@ -1323,7 +1342,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
   function consumeMessage(ctx, index, { quiet = false, rerender = true } = {}) {
     const message = ctx.chat[index];
-    if (!message || message.is_user || message.is_system) return { changed: false, record: null };
+    if (!message || !isNarrativeMessage(message)) return { changed: false, record: null };
     const parts = [];
     const primary = cleanField(message, 'mes');
     if (primary) parts.push(primary);
@@ -1424,7 +1443,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const list = [];
     for (let i = targetIndex - 1; i >= 0 && list.length < limit; i--) {
       const msg = ctx.chat[i];
-      if (!msg || msg.is_system) continue;
+      if (!msg || isTrueSystemMessage(msg)) continue;
       const cleaned = api.cleanStoryText(msg.mes, settings, ctx);
       if (!cleaned) continue;
       list.push({ floor: i, speaker: msg.name || (msg.is_user ? '用户' : '角色'), text: cleaned });
@@ -1438,7 +1457,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const list = [];
     for (let i = targetIndex - 1; i >= start && list.length < maxCount; i--) {
       const msg = ctx.chat[i];
-      if (!msg || msg.is_system) continue;
+      if (!msg || isTrueSystemMessage(msg)) continue;
       const cleaned = api.cleanStoryText(msg.mes, settings, ctx);
       if (!cleaned) continue;
       list.push({ floor: i, speaker: msg.name || (msg.is_user ? '用户' : '角色'), text: cleaned });
@@ -1461,7 +1480,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
           let tailStart = targetIndex;
           for (let i = targetIndex - 1; i >= 0; i--) {
             const msg = ctx.chat[i];
-            if (!msg || msg.is_system) continue;
+            if (!msg || isTrueSystemMessage(msg)) continue;
             if (!msg.is_user) {
               if (missingSet.has(i)) tailStart = i;
               else break;
@@ -1485,7 +1504,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const entries = messagesFor(ctx);
     const numeric = Number(index);
     const entry = Number.isInteger(numeric) ? entries[numeric] : null;
-    if (!entry || entry.message.is_user || entry.message.is_system) {
+    if (!entry || !isNarrativeMessage(entry.message)) {
       if (!quiet) notify('请选择一条有效的角色正文楼层', true);
       return null;
     }
@@ -1608,7 +1627,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const ctx = refreshChat();
     const store = storeFor(ctx, false);
     return messagesFor(ctx)
-      .filter(entry => !entry.message.is_user && !entry.message.is_system)
+      .filter(entry => isNarrativeMessage(entry.message))
       .map(entry => {
         const snap = snapshotFor(ctx, entry);
         const record = store?.records?.[snap.key];
@@ -1617,6 +1636,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
           index: entry.index,
           name: entry.message.name || '',
           preview: plain.slice(0, 40),
+          hidden: Boolean(entry.message.is_system),
           hasRecord: Boolean(record?.paragraphs?.length),
         };
       });
@@ -1638,7 +1658,8 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       }
       return {
         index: entry.index,
-        role: entry.message.is_user ? 'user' : entry.message.is_system ? 'system' : 'assistant',
+        role: entry.message.is_user ? 'user' : isNarrativeMessage(entry.message) ? 'assistant' : 'system',
+        hidden: Boolean(entry.message.is_system) && isNarrativeMessage(entry.message),
         hasComments: paragraphs.length > 0,
         paragraphCount: paragraphs.length,
         commentCount,
@@ -1687,7 +1708,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   async function generateLatest({ force = true } = {}) {
     const ctx = refreshChat();
     const entries = messagesFor(ctx);
-    const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
+    const latest = entries.slice().reverse().find(item => isNarrativeMessage(item.message));
     if (!latest) {
       notify('当前聊天没有角色正文楼层', true);
       return null;
@@ -1729,7 +1750,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     settings = useSettings;
     try {
       const entries = messagesFor(ctx);
-      const latest = entries.slice().reverse().find(item => !item.message.is_user && !item.message.is_system);
+      const latest = entries.slice().reverse().find(item => isNarrativeMessage(item.message));
       const targetText = latest
         ? api.cleanStoryText(latest.raw, useSettings, ctx)
         : '“你以为我真的在意吗？”他把茶杯重重搁在桌上，指尖却微微发白。';
@@ -2041,7 +2062,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const index = Number(mesEl.getAttribute('mesid'));
       const entry = entries[index];
       const root = mesEl.querySelector('.mes_text');
-      if (!entry || entry.message.is_user || entry.message.is_system) {
+      if (!entry || !isNarrativeMessage(entry.message)) {
         mesEl.querySelectorAll('.dp-floor-btn').forEach(b => b.remove());
         if (root) root.querySelectorAll('.rdpc-marker').forEach(marker => { marker.remove(); markers.delete(marker); });
         return;
@@ -2161,7 +2182,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       const ctx = refreshChat();
       const entries = messagesFor(ctx);
       const entry = entries[index];
-      if (!entry || entry.message.is_user || entry.message.is_system) return;
+      if (!entry || !isNarrativeMessage(entry.message)) return;
       const snap = snapshotFor(ctx, entry);
       if (!snap.chatId || snap.key === lastAutoTriggeredKey) return;
       if (storeFor(ctx)?.records?.[snap.key]) return;
@@ -2175,7 +2196,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const ctx = refreshChat();
     const numeric = Number(index);
     if (!Number.isInteger(numeric) || numeric < 0 || numeric >= ctx.chat.length) return;
-    const isAi = !ctx.chat[numeric]?.is_user && !ctx.chat[numeric]?.is_system;
+    const isAi = isNarrativeMessage(ctx.chat[numeric]);
     if (active && active.chatId === identity(ctx) && isAi) active.receivedIndexes.add(numeric);
     const result = consumeMessage(ctx, numeric);
     if (active && active.chatId === identity(ctx)) active.received = true;
@@ -2206,7 +2227,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       if (settings.mode === 'api-auto' && completedActive?.chatId === capturedIdentity) {
         const receivedList = Array.from(completedActive.receivedIndexes || []);
         const targetIdx = receivedList.length ? receivedList[receivedList.length - 1] : (ctx.chat.length - 1);
-        if (targetIdx >= 0 && !ctx.chat[targetIdx]?.is_user && !ctx.chat[targetIdx]?.is_system) {
+        if (targetIdx >= 0 && isNarrativeMessage(ctx.chat[targetIdx])) {
           scheduleAutoApiForFloor(targetIdx);
         }
       }
@@ -3417,7 +3438,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     const floorRefreshBtn = node('button', 'rdpc-mini-btn', '刷新');
     floorRefreshBtn.type = 'button';
     floorRow.append(floorLabel, floorSelect, floorGenBtn, floorRefreshBtn);
-    const floorHint = node('p', 'rdpc-floor-hint', '可选任意角色楼层（含历史楼层），#N 为消息头像旁的编号，✓ 表示该楼已有段评。这里生成不依赖消息「更多」菜单。');
+    const floorHint = node('p', 'rdpc-floor-hint', '可选任意角色楼层（含历史楼层与被隐藏的楼层），#N 为消息头像旁的编号，✓ 表示该楼已有段评。这里生成不依赖消息「更多」菜单。');
 
     statusCard.append(statusTextEl, statusBarEl, floorRow, floorHint, rawBox);
     scroll.append(statusCard);
@@ -3441,7 +3462,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
         const opt = node('option');
         opt.value = String(f.index);
         const preview = (f.preview || f.name || '').slice(0, 24);
-        opt.textContent = '#' + f.index + (f.hasRecord ? ' ✓' : '') + (preview ? ' · ' + preview : '');
+        opt.textContent = '#' + f.index + (f.hidden ? ' [隐藏]' : '') + (f.hasRecord ? ' ✓' : '') + (preview ? ' · ' + preview : '');
         floorSelect.append(opt);
       }
       floorSelect.value = floors.some(f => String(f.index) === previous)
