@@ -225,6 +225,11 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .rdpc-status-card { padding:10px 12px; border-radius:9px; background:var(--soft); border:1px solid var(--line); margin-bottom:10px; }
 .rdpc-status-text { font-size:12px; line-height:1.6; color:var(--ink); white-space:pre-line; overflow-wrap:anywhere; }
 .rdpc-status-bar { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-top:8px; }
+.rdpc-status-floor { display:flex; align-items:center; gap:7px; margin-top:8px; }
+.rdpc-status-floor > span { flex-shrink:0; font-size:11px; color:var(--muted); }
+.rdpc-status-floor select { flex:1; min-width:0; min-height:28px; padding:2px 6px; border:1px solid var(--line); border-radius:6px; background:var(--paper); color:var(--ink); font-size:11px; }
+.rdpc-status-floor select:disabled { opacity:.6; }
+.rdpc-floor-hint { margin:6px 0 0; font-size:10px; line-height:1.5; color:var(--muted); }
 .rdpc-seg { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin:4px 0 8px; }
 .rdpc-seg-btn { white-space:nowrap; min-height:34px; border:1px solid var(--line); border-radius:7px; background:transparent; color:var(--muted); font-size:12px; padding:4px 6px; }
 .rdpc-seg-btn[aria-pressed='true'] { color:var(--accent); border-color:var(--accent); background:var(--soft); font-weight:500; }
@@ -299,7 +304,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   let restoreFocus = null, themeAnchor = null, watchedAncestors = [], themeFrame = 0, refreshSheets = false;
   let disposed = false, toastTimer = 0, inTopLayer = false, state = { busy: false, status: '', apiJob: null };
   let prefs = normalizePrefs({}), confirmedPrefs = normalizePrefs({}), prefsLoaded = false;
-  let settingsView = null, preferenceTimer = 0, preferenceBusy = false, lastPageDark = false;
+  let settingsView = null, preferenceTimer = 0, preferenceBusy = false, lastPageDark = false, lastJobRunning = false;
   let geometryFrame = 0, geometry = null, gesture = null, cardResizeObserver = null;
   const preferenceOps = [], expandedComments = new Set(), pendingRecords = new WeakSet();
 
@@ -918,6 +923,12 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
         bar.append(rawBtn);
       }
     }
+    const running = Boolean(job.running);
+    if (settingsView.floorGenBtn) {
+      settingsView.floorGenBtn.disabled = running || !settingsView.floorSelect?.value;
+    }
+    if (lastJobRunning && !running && settingsView.refreshFloorOptions) settingsView.refreshFloorOptions();
+    lastJobRunning = running;
   }
 
   function refreshSettingsView() {
@@ -973,9 +984,67 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     const statusBarEl = node('div', 'rdpc-status-bar');
     const rawBox = node('pre', 'rdpc-preview-box');
     rawBox.hidden = true;
-    statusCard.append(statusTextEl, statusBarEl, rawBox);
+
+    // 手动指定楼层：不依赖消息「更多」菜单，任何历史楼层都能直接生成
+    const floorRow = node('div', 'rdpc-status-floor');
+    const floorLabel = node('span', '', '楼层');
+    const floorSelect = node('select');
+    floorSelect.className = 'rdpc-floor-select';
+    floorSelect.setAttribute('aria-label', '选择要生成段评的楼层');
+    const floorGenBtn = node('button', 'rdpc-mini-btn rdpc-accent', '生成段评');
+    floorGenBtn.type = 'button';
+    const floorRefreshBtn = node('button', 'rdpc-mini-btn', '刷新');
+    floorRefreshBtn.type = 'button';
+    floorRow.append(floorLabel, floorSelect, floorGenBtn, floorRefreshBtn);
+    const floorHint = node('p', 'rdpc-floor-hint', '可选任意角色楼层（含历史楼层），#N 为消息头像旁的编号，✓ 表示该楼已有段评。这里生成不依赖消息「更多」菜单。');
+
+    statusCard.append(statusTextEl, statusBarEl, floorRow, floorHint, rawBox);
     scroll.append(statusCard);
-    Object.assign(view, { statusTextEl, statusBarEl, rawBox });
+    Object.assign(view, { statusTextEl, statusBarEl, rawBox, floorSelect, floorGenBtn });
+
+    function refreshFloorOptions() {
+      const floors = controller?.listAiFloors?.() || [];
+      const previous = floorSelect.value;
+      floorSelect.replaceChildren();
+      if (!floors.length) {
+        const opt = node('option', '', '当前没有角色正文楼层');
+        opt.value = '';
+        floorSelect.append(opt);
+        floorSelect.disabled = true;
+        floorGenBtn.disabled = true;
+        return;
+      }
+      floorSelect.disabled = false;
+      floorGenBtn.disabled = Boolean(state.apiJob?.running);
+      for (const f of floors.slice().reverse()) {
+        const opt = node('option');
+        opt.value = String(f.index);
+        const preview = (f.preview || f.name || '').slice(0, 24);
+        opt.textContent = '#' + f.index + (f.hasRecord ? ' ✓' : '') + (preview ? ' · ' + preview : '');
+        floorSelect.append(opt);
+      }
+      floorSelect.value = floors.some(f => String(f.index) === previous)
+        ? previous
+        : String(floors[floors.length - 1].index);
+    }
+
+    floorGenBtn.addEventListener('click', async () => {
+      const idx = Number(floorSelect.value);
+      if (!floorSelect.value || !Number.isInteger(idx) || idx < 0) { notice('请选择一个有效的角色楼层', true); return; }
+      const job = state.apiJob || controller?.getApiJob?.() || {};
+      if (job.running) { notice('正在生成中，请稍候', true); return; }
+      floorGenBtn.disabled = true;
+      try {
+        await controller?.generateForFloor?.(idx, { force: true });
+      } catch (err) {
+        notice(err?.message || '生成失败', true);
+      } finally {
+        refreshFloorOptions();
+      }
+    });
+    floorRefreshBtn.addEventListener('click', () => refreshFloorOptions());
+    refreshFloorOptions();
+    view.refreshFloorOptions = refreshFloorOptions;
 
     const modeNames = { 'api-auto': '独立自动', 'api-manual': '独立手动', same: '同次附带' };
     const g1 = group(scroll, 'mode', '生成模式', true, modeNames[prefs.mode]);
@@ -987,7 +1056,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       btn.addEventListener('click', () => { g1.setHint(label); void queuePreferencePatch({ mode: key }); });
       view.modeButtons.set(key, btn); seg.append(btn);
     }
-    g1.body.append(seg, node('p', 'rdpc-help', '自动在正文结束后调用独立接口；手动从楼层更多菜单触发；同次附带随正文一起输出。'));
+    g1.body.append(seg, node('p', 'rdpc-help', '自动在正文结束后调用独立接口；手动可从消息「更多」菜单或下方楼层列表触发；同次附带随正文一起输出。'));
 
     const g2 = group(scroll, 'count', '数量与气泡', false);
     view.ranges = {};

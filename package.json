@@ -1,6 +1,6 @@
 {
   "name": "duanping",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "SillyTavern 晋江段落评论二改版：支持热更新、独立 API 与柏宝书渠道复用、提示词可视化编辑",
   "type": "module",
   "scripts": {

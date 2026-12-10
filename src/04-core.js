@@ -879,6 +879,25 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     }
   }
 
+  /** 列出所有角色正文楼层（供设置面板手动指定楼层） */
+  function listAiFloors() {
+    const ctx = refreshChat();
+    const store = storeFor(ctx, false);
+    return messagesFor(ctx)
+      .filter(entry => !entry.message.is_user && !entry.message.is_system)
+      .map(entry => {
+        const snap = snapshotFor(ctx, entry);
+        const record = store?.records?.[snap.key];
+        const plain = String(entry.raw || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        return {
+          index: entry.index,
+          name: entry.message.name || '',
+          preview: plain.slice(0, 40),
+          hasRecord: Boolean(record?.paragraphs?.length),
+        };
+      });
+  }
+
   async function generateLatest({ force = true } = {}) {
     const ctx = refreshChat();
     const entries = messagesFor(ctx);
@@ -1056,8 +1075,15 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
   /** 注入楼层消息「更多」菜单（.extraMesButtons），样式完全继承 ST 原生与美化主题 */
   function syncFloorButtons(mesEl, entry, hasRecord) {
-    const extraBar = mesEl.querySelector('.extraMesButtons');
-    if (!extraBar) return;
+    // 优先放进「更多」菜单；个别主题/前端会移除 extraMesButtons，退回原生按钮条，保证入口始终存在
+    const extraBar = mesEl.querySelector('.extraMesButtons') || mesEl.querySelector('.mes_buttons');
+    if (!extraBar) {
+      if (!syncFloorButtons.warned) {
+        syncFloorButtons.warned = true;
+        console.warn('[段评] 未找到消息按钮容器，楼层段评按钮无法注入');
+      }
+      return;
+    }
 
     let genBtn = extraBar.querySelector('.dp-floor-gen');
     if (!genBtn) {
@@ -1587,6 +1613,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     testActiveChannel() { return api.testChannel(api.resolveActiveChannel(settingsFor(context()), context())); },
     fetchCustomModels(url, key) { return api.fetchModels(url, key); },
     generateForFloor,
+    listAiFloors,
     generateLatest,
     retryLastGeneration,
     stopGeneration,
