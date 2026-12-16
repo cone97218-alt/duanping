@@ -333,13 +333,16 @@ function makeDPApi({ win }) {
     return out.trim();
   }
 
-  /** 解析当前应使用的 ST-API 渠道配置 */
+  /** 解析当前应使用的 ST-API 渠道配置（优先读取 ST-API「拓展」路由） */
   function resolveActiveChannel(settings, ctx = getContextSafe()) {
-    const key = String(settings?.channelKey || '').trim();
+    const route = ctx?.extensionSettings?.apiVault?.extensionRoutes?.duanping;
+    const routePid = typeof route?.profileId === 'string' ? route.profileId.trim() : '';
+    const routeModel = typeof route?.model === 'string' ? route.model.trim() : '';
+    const key = routePid || String(settings?.channelKey || '').trim();
     const channels = discoverChannels(ctx);
     const found = channels.find(ch => ch.key === key) || channels[0] || null;
     if (!found) return null;
-    const pickedModel = String(settings?.model || '').trim() || found.model || found.models?.[0] || '';
+    const pickedModel = routeModel || String(settings?.model || '').trim() || found.model || found.models?.[0] || '';
     return {
       kind: 'proxy',
       ...found,

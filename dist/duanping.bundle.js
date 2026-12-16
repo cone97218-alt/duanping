@@ -1,4 +1,4 @@
-/* 段评 v2.4.0 (aec125a5fe53) — Built at 2026-12-16T03:03:48.993Z */
+/* 段评 v2.4.0 (6e3e4c52dd74) — Built at 2026-12-16T08:08:47.783Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
@@ -7,7 +7,7 @@ const DP_META = Object.freeze({
   VERSION: '2.4.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: 'aec125a5fe53',
+  BUILD_HASH: '6e3e4c52dd74',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -447,13 +447,16 @@ function makeDPApi({ win }) {
     return out.trim();
   }
 
-  /** 解析当前应使用的 ST-API 渠道配置 */
+  /** 解析当前应使用的 ST-API 渠道配置（优先读取 ST-API「拓展」路由） */
   function resolveActiveChannel(settings, ctx = getContextSafe()) {
-    const key = String(settings?.channelKey || '').trim();
+    const route = ctx?.extensionSettings?.apiVault?.extensionRoutes?.duanping;
+    const routePid = typeof route?.profileId === 'string' ? route.profileId.trim() : '';
+    const routeModel = typeof route?.model === 'string' ? route.model.trim() : '';
+    const key = routePid || String(settings?.channelKey || '').trim();
     const channels = discoverChannels(ctx);
     const found = channels.find(ch => ch.key === key) || channels[0] || null;
     if (!found) return null;
-    const pickedModel = String(settings?.model || '').trim() || found.model || found.models?.[0] || '';
+    const pickedModel = routeModel || String(settings?.model || '').trim() || found.model || found.models?.[0] || '';
     return {
       kind: 'proxy',
       ...found,
