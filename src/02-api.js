@@ -1,4 +1,4 @@
-/* 02-api.js — 柏宝书/柏宝绘渠道复用、ST 服务端代理请求、世界书与正文清洗 */
+/* 02-api.js — 只读 ST-API (apiVault) 渠道、ST 服务端代理请求、世界书与正文清洗 */
 function makeDPApi({ win }) {
   const GENERATE_URL = '/api/backends/chat-completions/generate';
   const STATUS_URL = '/api/backends/chat-completions/status';
@@ -12,61 +12,46 @@ function makeDPApi({ win }) {
   function normalizeBaseUrl(url) {
     let u = String(url || '').trim().replace(/\/+$/, '');
     if (!u) return '';
-    if (!/\/v\d+$/.test(u) && !/\/chat\/completions$/.test(u)) u += '/v1';
-    return u.replace(/\/chat\/completions$/, '');
-  }
-
-  function labelForExtensionKey(key) {
-    const lower = String(key || '').toLowerCase();
-    if (lower === 'baibai_book') return '柏宝书';
-    if (lower.includes('draw') || lower.includes('paint') || lower.includes('hui') || lower.includes('art')) return '柏宝绘';
-    if (lower.includes('baibai')) return '柏宝系列';
-    return key;
+    if (/\/chat\/completions$/i.test(u)) return u.replace(/\/chat\/completions$/i, '');
+    if (/^https?:\/\/[^/?#]+$/i.test(u)) return u + '/v1';
+    return u;
   }
 
   /**
-   * 自动发现柏宝书 / 柏宝绘已保存的副 API 渠道
-   * 主来源：ctx.extensionSettings['baibai_book'].channels
-   * 兼容扫描所有含 channels 数组的 baibai* 扩展设置
+   * 只读读取 ST-API（apiVault）保存的渠道列表
+   * 来源：ctx.extensionSettings['apiVault'].profiles
    */
   function discoverChannels(ctx = getContextSafe()) {
-    const ext = ctx?.extensionSettings;
-    if (!ext || typeof ext !== 'object') return [];
+    const raw = ctx?.extensionSettings?.apiVault?.profiles;
+    if (!Array.isArray(raw)) return [];
     const results = [];
     const seen = new Set();
-
-    const keys = Object.keys(ext).sort((a, b) => {
-      if (a === 'baibai_book') return -1;
-      if (b === 'baibai_book') return 1;
-      return a.localeCompare(b);
-    });
-
-    for (const key of keys) {
-      if (!/baibai/i.test(key)) continue;
-      const bucket = ext[key];
-      const list = Array.isArray(bucket?.channels) ? bucket.channels : [];
-      const sourceLabel = labelForExtensionKey(key);
-      for (const ch of list) {
-        if (!ch || typeof ch !== 'object' || !ch.url || !ch.model) continue;
-        const compositeKey = `${key}:${ch.id || `${ch.url}|${ch.model}`}`;
-        if (seen.has(compositeKey)) continue;
-        seen.add(compositeKey);
-        results.push({
-          key: compositeKey,
-          id: String(ch.id || compositeKey),
-          sourceKey: key,
-          sourceLabel,
-          name: String(ch.name || ch.model || '未命名渠道').trim(),
-          url: String(ch.url || '').trim(),
-          apiKey: String(ch.key || '').trim(),
-          model: String(ch.model || '').trim(),
-          temperature: Number.isFinite(Number(ch.temperature)) ? Number(ch.temperature) : 1.0,
-          maxTokens: Number.isFinite(Number(ch.maxTokens)) ? Number(ch.maxTokens) : 4096,
-          stream: Boolean(ch.stream),
-          prefill: ch.prefill !== false,
-          excludeParams: Array.isArray(ch.excludeParams) ? ch.excludeParams.map(String).filter(Boolean) : [],
-        });
-      }
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || '').trim();
+      const url = String(item.url || '').trim();
+      if (!id || !url || seen.has(id)) continue;
+      seen.add(id);
+      const models = Array.isArray(item.models)
+        ? Array.from(new Set(item.models.filter(m => typeof m === 'string' && m.trim()).map(m => m.trim())))
+        : [];
+      const model = String(item.model || '').trim() || models[0] || '';
+      results.push({
+        key: id,
+        id,
+        sourceKey: 'apiVault',
+        sourceLabel: 'ST-API',
+        name: String(item.name || url || '未命名渠道').trim(),
+        url,
+        apiKey: String(item.key || '').trim(),
+        model,
+        models,
+        temperature: 1.0,
+        maxTokens: 4096,
+        stream: false,
+        prefill: true,
+        excludeParams: [],
+      });
     }
     return results;
   }
@@ -348,55 +333,32 @@ function makeDPApi({ win }) {
     return out.trim();
   }
 
-  /** 解析当前应使用的渠道配置 */
+  /** 解析当前应使用的 ST-API 渠道配置 */
   function resolveActiveChannel(settings, ctx = getContextSafe()) {
-    const key = String(settings?.channelKey || '');
-    if (key === '__main__') {
-      return { kind: 'main', name: '跟随主接口', prefill: false };
-    }
-    if (key === '__custom__') {
-      const c = settings?.customApi || {};
-      return {
-        kind: 'proxy',
-        name: c.model ? `自定义 · ${c.model}` : '自定义接口',
-        url: String(c.url || '').trim(),
-        apiKey: String(c.key || '').trim(),
-        model: String(c.model || '').trim(),
-        temperature: settings.overrideTemp != null ? settings.overrideTemp : (Number(c.temperature) || 1.0),
-        maxTokens: settings.overrideMaxTokens != null ? settings.overrideMaxTokens : (Number(c.maxTokens) || 4096),
-        stream: Boolean(c.stream),
-        prefill: c.prefill !== false,
-        excludeParams: [],
-      };
-    }
+    const key = String(settings?.channelKey || '').trim();
     const channels = discoverChannels(ctx);
     const found = channels.find(ch => ch.key === key) || channels[0] || null;
-    if (found) {
-      return {
-        kind: 'proxy',
-        ...found,
-        temperature: settings.overrideTemp != null ? settings.overrideTemp : found.temperature,
-        maxTokens: settings.overrideMaxTokens != null ? settings.overrideMaxTokens : found.maxTokens,
-      };
-    }
-    return null;
+    if (!found) return null;
+    const pickedModel = String(settings?.model || '').trim() || found.model || found.models?.[0] || '';
+    return {
+      kind: 'proxy',
+      ...found,
+      model: pickedModel,
+      temperature: settings?.overrideTemp != null ? settings.overrideTemp : 1.0,
+      maxTokens: settings?.overrideMaxTokens != null ? settings.overrideMaxTokens : 4096,
+      stream: Boolean(settings?.stream),
+      prefill: settings?.prefill !== false,
+    };
   }
 
-  /** 发起补全请求（走 ST 服务端代理或 generateRaw） */
+  /** 发起补全请求（统一经 ST 服务端代理转发至所选 ST-API 渠道） */
   async function requestCompletion(channel, messages, { signal } = {}) {
     const ctx = getContextSafe();
     if (!ctx) throw new Error('SillyTavern 上下文不可用');
-    if (!channel) throw new Error('未选择可用接口，请先在接口页配置或同步柏宝书渠道');
-
-    if (channel.kind === 'main') {
-      if (typeof ctx.generateRaw !== 'function') throw new Error('当前酒馆版本不支持跟随主接口');
-      const content = String((await ctx.generateRaw({ prompt: messages, responseLength: 8192 })) || '').trim();
-      if (!content) throw new Error('主接口返回空内容');
-      return content;
-    }
+    if (!channel) throw new Error('未找到可用的 ST-API 渠道，请先在 ST-API 中添加渠道');
 
     if (!channel.url || !channel.model) {
-      throw new Error('接口地址或模型未填写完整');
+      throw new Error('所选 ST-API 渠道缺少地址或模型，请在段评设置或 ST-API 中选择模型');
     }
 
     const outMessages = channel.prefill === false && messages[messages.length - 1]?.role === 'assistant'
@@ -412,6 +374,7 @@ function makeDPApi({ win }) {
       temperature: Number.isFinite(Number(channel.temperature)) ? Number(channel.temperature) : 1.0,
       max_tokens: Number.isFinite(Number(channel.maxTokens)) ? Number(channel.maxTokens) : 4096,
       stream: Boolean(channel.stream),
+      tool_choice: 'none',
       presence_penalty: 0,
       frequency_penalty: 0,
     };

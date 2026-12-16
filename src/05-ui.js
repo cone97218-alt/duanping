@@ -359,9 +359,11 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     return {
       mode: DP_MODE_SET.has(value.mode) ? value.mode : DP_DEFAULTS.mode,
       channelKey: typeof value.channelKey === 'string' ? value.channelKey : '',
+      model: typeof value.model === 'string' ? value.model : '',
       overrideTemp: value.overrideTemp ?? null,
       overrideMaxTokens: value.overrideMaxTokens ?? null,
-      customApi: { ...DP_DEFAULTS.customApi, ...(value.customApi || {}) },
+      stream: Boolean(value.stream),
+      prefill: value.prefill !== false,
       contextFloors: bounded(value.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: value.includeWorldInfo === true,
       historySource: value.historySource === 'baibai' ? 'baibai' : 'floors',
@@ -385,7 +387,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   }
   function mergePatch(base, patch) {
     const next = { ...base, ...patch };
-    for (const key of ['customColors', 'pointRange', 'commentRange', 'panelSize', 'panelPosition', 'customApi']) {
+    for (const key of ['customColors', 'pointRange', 'commentRange', 'panelSize', 'panelPosition']) {
       if (base[key] && patch[key]) next[key] = { ...base[key], ...patch[key] };
     }
     return next;
@@ -1135,39 +1137,62 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   }
 
   function renderApiTab(scroll, view) {
-    const g1 = group(scroll, 'channel', '接口渠道', true);
+    const g1 = group(scroll, 'channel', 'ST-API 渠道', true);
     const chRow = node('div', 'rdpc-inline-row');
     const chSelect = node('select');
     const refreshBtn = node('button', 'rdpc-mini-btn', '刷新'); refreshBtn.type = 'button';
     const testBtn = node('button', 'rdpc-mini-btn rdpc-accent', '测试'); testBtn.type = 'button';
-    const customBox = node('div');
 
-    function toggleCustomBox() { customBox.hidden = chSelect.value !== '__custom__'; queueGeometry(); }
+    const modelInput = node('input');
+    modelInput.type = 'text';
+    modelInput.placeholder = '留空跟随 ST-API 渠道默认模型';
+    modelInput.value = prefs.model || '';
+    const fetchBtn = node('button', 'rdpc-mini-btn', '拉取'); fetchBtn.type = 'button';
+    const modelDatalist = node('datalist'); modelDatalist.id = 'dp-stapi-models';
+    modelInput.setAttribute('list', 'dp-stapi-models');
+
+    let latestChannels = [];
+    function currentChannelObj() {
+      return latestChannels.find(ch => ch.key === chSelect.value) || latestChannels[0] || null;
+    }
+    function syncModelDatalist() {
+      const ch = currentChannelObj();
+      modelDatalist.replaceChildren();
+      const list = Array.isArray(ch?.models) ? ch.models : [];
+      for (const m of list) {
+        const o = node('option'); o.value = m; modelDatalist.append(o);
+      }
+      modelInput.placeholder = ch?.model ? `留空默认：${ch.model}` : '选择或输入模型名';
+    }
     function populateChannels() {
-      const channels = controller?.listChannels?.() || [];
+      latestChannels = controller?.listChannels?.() || [];
       const currentKey = chSelect.value || prefs.channelKey;
       chSelect.replaceChildren();
-      for (const ch of channels) {
-        const opt = node('option', '', ch.name + ' · ' + ch.model); opt.value = ch.key; chSelect.append(opt);
+      if (!latestChannels.length) {
+        const emptyOpt = node('option', '', '未检测到 ST-API 渠道（请先在 ST-API 中添加）');
+        emptyOpt.value = '';
+        chSelect.append(emptyOpt);
+        chSelect.value = '';
+        g1.setHint('无渠道');
+      } else {
+        for (const ch of latestChannels) {
+          const label = ch.model ? `${ch.name} · ${ch.model}` : ch.name;
+          const opt = node('option', '', label); opt.value = ch.key; chSelect.append(opt);
+        }
+        if (latestChannels.some(ch => ch.key === currentKey)) chSelect.value = currentKey;
+        else chSelect.value = latestChannels[0].key;
+        g1.setHint('ST-API ' + latestChannels.length + ' 个');
       }
-      const mainOpt = node('option', '', '跟随主接口'); mainOpt.value = '__main__'; chSelect.append(mainOpt);
-      const customOpt = node('option', '', '自定义接口'); customOpt.value = '__custom__'; chSelect.append(customOpt);
-      if (Array.from(chSelect.options).some(o => o.value === currentKey)) chSelect.value = currentKey;
-      else chSelect.value = channels.length ? channels[0].key : '__main__';
-      g1.setHint(channels.length ? '柏宝书 ' + channels.length + ' 个' : '未检测到柏宝书');
-      toggleCustomBox();
+      syncModelDatalist();
+      queueGeometry();
     }
 
-    const urlInput = node('input'); urlInput.type = 'text'; urlInput.placeholder = 'https://api.example.com/v1'; urlInput.value = prefs.customApi?.url || '';
-    const keyInput = node('input'); keyInput.type = 'password'; keyInput.placeholder = 'sk-...'; keyInput.value = prefs.customApi?.key || '';
-    const modelInput = node('input'); modelInput.type = 'text'; modelInput.placeholder = '模型'; modelInput.value = prefs.customApi?.model || '';
-    const fetchBtn = node('button', 'rdpc-mini-btn', '拉取'); fetchBtn.type = 'button';
-    const modelDatalist = node('datalist'); modelDatalist.id = 'dp-custom-models';
-    modelInput.setAttribute('list', 'dp-custom-models');
     fetchBtn.addEventListener('click', async () => {
+      const ch = currentChannelObj();
+      if (!ch) { notice('请先在 ST-API 中添加渠道', true); return; }
       fetchBtn.disabled = true;
       try {
-        const list = await controller.fetchCustomModels(urlInput.value.trim(), keyInput.value.trim());
+        const list = await controller.fetchCustomModels(ch.url, ch.apiKey);
         modelDatalist.replaceChildren();
         for (const m of list) { const o = node('option'); o.value = m; modelDatalist.append(o); }
         if (list.length && !modelInput.value.trim()) modelInput.value = list[0];
@@ -1175,14 +1200,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       } catch (err) { notice(err?.message || '拉取失败', true); }
       finally { fetchBtn.disabled = false; }
     });
-    const streamInput = node('input'); streamInput.type = 'checkbox'; streamInput.checked = Boolean(prefs.customApi?.stream);
-    const prefillInput = node('input'); prefillInput.type = 'checkbox'; prefillInput.checked = prefs.customApi?.prefill !== false;
-    const mWrap = node('div', 'rdpc-inline-row'); mWrap.style.cssText = 'flex:1;min-width:0;justify-content:flex-end'; mWrap.append(modelInput, fetchBtn, modelDatalist);
-    const r3 = node('div', 'rdpc-setting'); r3.append(node('label', '', '模型'), mWrap);
-    customBox.append(settingRow('地址', urlInput), settingRow('密钥', keyInput), r3, settingRow('流式', streamInput), settingRow('预填充', prefillInput));
 
-    chSelect.addEventListener('change', toggleCustomBox);
-    refreshBtn.addEventListener('click', () => { populateChannels(); notice('已刷新渠道'); });
+    chSelect.addEventListener('change', syncModelDatalist);
+    refreshBtn.addEventListener('click', () => { populateChannels(); notice('已刷新 ST-API 渠道'); });
     testBtn.addEventListener('click', async () => {
       testBtn.disabled = true;
       try {
@@ -1192,23 +1212,30 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
       } catch (err) { notice(err?.message || '测试失败', true); }
       finally { testBtn.disabled = false; }
     });
+
+    const mWrap = node('div', 'rdpc-inline-row'); mWrap.style.cssText = 'flex:1;min-width:0;justify-content:flex-end'; mWrap.append(modelInput, fetchBtn, modelDatalist);
+    const modelRow = node('div', 'rdpc-setting'); modelRow.append(node('label', '', '模型'), mWrap);
     chRow.append(chSelect, refreshBtn, testBtn);
-    g1.body.append(chRow, node('p', 'rdpc-help', '直接复用柏宝书已保存的渠道，请求经酒馆服务端代理。'), customBox);
+    g1.body.append(chRow, modelRow, node('p', 'rdpc-help', '仅读取 ST-API 渠道，请求经酒馆服务端代理。'));
     populateChannels();
 
     const g2 = group(scroll, 'param', '参数微调', false);
-    const tempInput = node('input'); tempInput.type = 'number'; tempInput.min = '0'; tempInput.max = '2'; tempInput.step = '0.05'; tempInput.placeholder = '默认';
+    const tempInput = node('input'); tempInput.type = 'number'; tempInput.min = '0'; tempInput.max = '2'; tempInput.step = '0.05'; tempInput.placeholder = '1.0';
     tempInput.value = prefs.overrideTemp != null ? String(prefs.overrideTemp) : '';
-    const tokInput = node('input'); tokInput.type = 'number'; tokInput.min = '256'; tokInput.max = '32768'; tokInput.step = '256'; tokInput.placeholder = '默认';
+    const tokInput = node('input'); tokInput.type = 'number'; tokInput.min = '256'; tokInput.max = '32768'; tokInput.step = '256'; tokInput.placeholder = '4096';
     tokInput.value = prefs.overrideMaxTokens != null ? String(prefs.overrideMaxTokens) : '';
-    g2.body.append(settingRow('温度', tempInput), settingRow('输出上限', tokInput), node('p', 'rdpc-help', '留空沿用渠道自身的参数。'));
+    const streamInput = node('input'); streamInput.type = 'checkbox'; streamInput.checked = Boolean(prefs.stream);
+    const prefillInput = node('input'); prefillInput.type = 'checkbox'; prefillInput.checked = prefs.prefill !== false;
+    g2.body.append(settingRow('温度', tempInput), settingRow('输出上限', tokInput), settingRow('流式输出', streamInput), settingRow('结尾预填充', prefillInput), node('p', 'rdpc-help', '留空沿用默认值。'));
 
     view.saveHandler = async (silent = false) => {
       const ok = await queuePreferencePatch({
         channelKey: chSelect.value,
+        model: modelInput.value.trim(),
         overrideTemp: tempInput.value.trim() === '' ? null : Number(tempInput.value),
         overrideMaxTokens: tokInput.value.trim() === '' ? null : Number(tokInput.value),
-        customApi: { url: urlInput.value.trim(), key: keyInput.value.trim(), model: modelInput.value.trim(), temperature: 1.0, maxTokens: 4096, stream: streamInput.checked, prefill: prefillInput.checked },
+        stream: streamInput.checked,
+        prefill: prefillInput.checked,
       });
       if (ok && !silent) notice('已保存');
       return ok;

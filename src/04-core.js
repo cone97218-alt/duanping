@@ -174,7 +174,6 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
   function copySettings(value) {
     return {
       ...value,
-      customApi: { ...(value.customApi || DP_DEFAULTS.customApi) },
       pointRange: { ...(value.pointRange || DP_DEFAULTS.pointRange) },
       commentRange: { ...(value.commentRange || DP_DEFAULTS.commentRange) },
       customColors: { ...(value.customColors || DP_DEFAULT_COLORS) },
@@ -218,21 +217,14 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const legacyComments = saved.commentsPerPoint == null ? DP_DEFAULTS.commentRange : { min: 3, max: settingNumber(saved.commentsPerPoint, 3, 8, 4) };
     const presets = normalizePromptPresets(saved.promptPresets);
     const activePresetId = presets.some(p => p.id === saved.activePresetId) ? saved.activePresetId : presets[0].id;
-    const customApiRaw = saved.customApi && typeof saved.customApi === 'object' ? saved.customApi : {};
     return {
       mode: DP_MODE_SET.has(saved.mode) ? saved.mode : DP_DEFAULTS.mode,
       channelKey: typeof saved.channelKey === 'string' ? saved.channelKey : '',
+      model: typeof saved.model === 'string' ? saved.model : '',
       overrideTemp: optionalFloat(saved.overrideTemp, 0, 2),
       overrideMaxTokens: optionalInt(saved.overrideMaxTokens, 256, 32768),
-      customApi: {
-        url: typeof customApiRaw.url === 'string' ? customApiRaw.url : '',
-        key: typeof customApiRaw.key === 'string' ? customApiRaw.key : '',
-        model: typeof customApiRaw.model === 'string' ? customApiRaw.model : '',
-        temperature: optionalFloat(customApiRaw.temperature, 0, 2) ?? 1.0,
-        maxTokens: optionalInt(customApiRaw.maxTokens, 256, 32768) ?? 4096,
-        stream: Boolean(customApiRaw.stream),
-        prefill: customApiRaw.prefill !== false,
-      },
+      stream: saved.stream === true,
+      prefill: saved.prefill !== false,
       contextFloors: settingNumber(saved.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: saved.includeWorldInfo === true,
       historySource: saved.historySource === 'baibai' ? 'baibai' : 'floors',
@@ -1606,16 +1598,11 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
 
     if (has('mode') && DP_MODE_SET.has(input.mode)) next.mode = input.mode;
     if (has('channelKey') && typeof input.channelKey === 'string') next.channelKey = input.channelKey;
+    if (has('model') && typeof input.model === 'string') next.model = input.model.trim();
     if (has('overrideTemp')) next.overrideTemp = optionalFloat(input.overrideTemp, 0, 2);
     if (has('overrideMaxTokens')) next.overrideMaxTokens = optionalInt(input.overrideMaxTokens, 256, 32768);
-    if (has('customApi') && input.customApi && typeof input.customApi === 'object') {
-      next.customApi = {
-        ...next.customApi,
-        ...input.customApi,
-        temperature: optionalFloat(input.customApi.temperature ?? next.customApi.temperature, 0, 2) ?? 1.0,
-        maxTokens: optionalInt(input.customApi.maxTokens ?? next.customApi.maxTokens, 256, 32768) ?? 4096,
-      };
-    }
+    if (has('stream') && typeof input.stream === 'boolean') next.stream = input.stream;
+    if (has('prefill') && typeof input.prefill === 'boolean') next.prefill = input.prefill;
     if (has('contextFloors')) next.contextFloors = settingNumber(input.contextFloors, 0, 10, base.contextFloors);
     if (has('includeWorldInfo') && typeof input.includeWorldInfo === 'boolean') next.includeWorldInfo = input.includeWorldInfo;
     if (has('historySource')) next.historySource = input.historySource === 'baibai' ? 'baibai' : 'floors';
