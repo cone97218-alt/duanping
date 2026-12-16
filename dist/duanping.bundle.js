@@ -1,4 +1,4 @@
-/* 段评 v2.4.0 (6e3e4c52dd74) — Built at 2026-12-16T08:08:47.783Z */
+/* 段评 v2.4.0 (19e8886fb154) — Built at 2026-12-16T08:14:12.685Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
@@ -7,7 +7,7 @@ const DP_META = Object.freeze({
   VERSION: '2.4.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: '6e3e4c52dd74',
+  BUILD_HASH: '19e8886fb154',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -2240,6 +2240,57 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     win.addEventListener('resize', updateMarkerSize, { signal: clickAc.signal });
     removers.push(() => clickAc.abort());
 
+    let syncingFromStApi = false;
+    const syncDuanpingRouteToStApi = (curSettings, ctxObj) => {
+      if (syncingFromStApi) return;
+      const vault = ctxObj?.extensionSettings?.apiVault;
+      if (!vault || typeof vault !== 'object') return;
+      if (!vault.extensionRoutes || typeof vault.extensionRoutes !== 'object') vault.extensionRoutes = {};
+      const pid = String(curSettings?.channelKey || '').trim();
+      const mod = String(curSettings?.model || '').trim();
+      const prev = vault.extensionRoutes.duanping;
+      if (prev?.profileId === pid && prev?.model === mod) return;
+      vault.extensionRoutes.duanping = { profileId: pid, model: mod };
+      try {
+        win.dispatchEvent(new CustomEvent('stapi:route-updated-from-ext', {
+          detail: { extId: 'duanping', profileId: pid, model: mod },
+        }));
+      } catch (_) {}
+    };
+    const registerDuanpingConsumer = () => {
+      const reg = (win.__STAPI_CONSUMERS__ ||= {});
+      const entry = {
+        id: 'duanping',
+        name: '晋江段评',
+        desc: '楼层弹幕 · 读者段评',
+        icon: 'fa-comments',
+        order: 30,
+        getRoute: () => {
+          const s = settingsFor(context());
+          return { profileId: String(s.channelKey || '').trim(), model: String(s.model || '').trim() };
+        },
+        onRouteChange: (next) => {
+          syncingFromStApi = true;
+          Promise.resolve(setSettings({
+            channelKey: typeof next?.profileId === 'string' ? next.profileId.trim() : '',
+            model: typeof next?.model === 'string' ? next.model.trim() : '',
+          })).catch(() => {}).finally(() => { syncingFromStApi = false; });
+        },
+      };
+      reg.duanping = entry;
+      try { win.dispatchEvent(new CustomEvent('stapi:consumers-changed')); } catch (_) {}
+      removers.push(() => {
+        if (win.__STAPI_CONSUMERS__?.duanping === entry) {
+          delete win.__STAPI_CONSUMERS__.duanping;
+          try { win.dispatchEvent(new CustomEvent('stapi:consumers-changed')); } catch (_) {}
+        }
+      });
+    };
+    // Expose sync helper on closure
+    win.__rdpcSyncRouteToStApi = syncDuanpingRouteToStApi;
+    removers.push(() => { if (win.__rdpcSyncRouteToStApi === syncDuanpingRouteToStApi) delete win.__rdpcSyncRouteToStApi; });
+    registerDuanpingConsumer();
+
     if (consumeAll(ctx, { quiet: true })) enqueueMetadataSave(identity(ctx)).catch(error => notify(error.message, true));
     ensureMenuEntry();
     attachObserver(); render();
@@ -2318,6 +2369,9 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
     const revision = ++settingsRevision;
     ctx.extensionSettings[SETTINGS_KEY] = committed;
     settings = settingsFor(ctx);
+    if (has('channelKey') || has('model')) {
+      try { win.__rdpcSyncRouteToStApi?.(settings, ctx); } catch (_) {}
+    }
     updateMarkerSize();
     state(); scheduleRender();
     try {
