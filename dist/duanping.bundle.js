@@ -1,4 +1,4 @@
-/* 段评 v2.4.0 (19e8886fb154) — Built at 2026-12-16T08:14:12.685Z */
+/* 段评 v2.4.0 (cb25ee1517e8) — Built at 2026-12-16T08:34:00.036Z */
 (() => {
 'use strict';
 /* 01-constants.js — 元信息、默认设置与内置提示词模板 */
@@ -7,7 +7,7 @@ const DP_META = Object.freeze({
   VERSION: '2.4.0',
   REPO: 'cone97218-alt/duanping',
   BRANCH: 'main',
-  BUILD_HASH: '19e8886fb154',
+  BUILD_HASH: 'cb25ee1517e8',
   RUNTIME_KEY: Symbol.for('duanping-runtime'),
   LEGACY_SLOT: '__raindayIndependentParagraphCommentsV1__',
   NS: 'rainday_paragraph_comments_v1',
@@ -90,7 +90,7 @@ const DP_DEFAULTS = Object.freeze({
   model: '',
   overrideTemp: null,
   overrideMaxTokens: null,
-  stream: false,
+  stream: true,
   prefill: true,
   contextFloors: 2,
   includeWorldInfo: false,
@@ -404,12 +404,15 @@ function makeDPApi({ win }) {
   }
 
   function extractContent(data) {
-    return String(
-      data?.choices?.[0]?.message?.content ??
+    const msg = data?.choices?.[0]?.message;
+    const content = String(
+      msg?.content ??
       data?.choices?.[0]?.text ??
       data?.content ??
       ''
     ).trim();
+    if (content) return content;
+    return String(msg?.reasoning ?? msg?.reasoning_content ?? msg?.thinking ?? '').trim();
   }
 
   async function readSseContent(resp) {
@@ -421,6 +424,7 @@ function makeDPApi({ win }) {
     const decoder = new TextDecoder();
     let buf = '';
     let out = '';
+    let reasoningOut = '';
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -435,8 +439,12 @@ function makeDPApi({ win }) {
         try {
           const json = JSON.parse(payload);
           if (json?.error) throw new Error(json.error.message || '接口返回错误');
-          const delta = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
+          const choice = json?.choices?.[0];
+          const src = choice?.delta ?? choice?.message;
+          const delta = src?.content ?? choice?.text;
           if (typeof delta === 'string') out += delta;
+          const rDelta = src?.reasoning ?? src?.reasoning_content ?? src?.thinking;
+          if (typeof rDelta === 'string') reasoningOut += rDelta;
         } catch (err) {
           if (err && err.message && err.message !== 'Unexpected end of JSON input' && !/JSON/i.test(err.message)) {
             throw err;
@@ -444,7 +452,7 @@ function makeDPApi({ win }) {
         }
       }
     }
-    return out.trim();
+    return out.trim() || reasoningOut.trim();
   }
 
   /** 解析当前应使用的 ST-API 渠道配置（优先读取 ST-API「拓展」路由） */
@@ -490,10 +498,7 @@ function makeDPApi({ win }) {
       messages: outMessages,
       temperature: Number.isFinite(Number(channel.temperature)) ? Number(channel.temperature) : 1.0,
       max_tokens: Number.isFinite(Number(channel.maxTokens)) ? Number(channel.maxTokens) : 4096,
-      stream: Boolean(channel.stream),
-      tool_choice: 'none',
-      presence_penalty: 0,
-      frequency_penalty: 0,
+      stream: channel.stream !== false,
     };
 
     for (const p of channel.excludeParams || []) {
@@ -511,7 +516,8 @@ function makeDPApi({ win }) {
     const resp = await win.fetch(GENERATE_URL, fetchOpts);
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      throw new Error(`接口请求失败 ${resp.status}：${errText.slice(0, 240)}`);
+      const keyHint = resp.status === 401 && !channel.apiKey ? '（该 ST-API 渠道缺少明文密钥，请在 ST-API 中补填）' : '';
+      throw new Error(`接口请求失败 ${resp.status}${keyHint}：${errText.slice(0, 240)}`);
     }
 
     if (body.stream) {
@@ -904,7 +910,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       model: typeof saved.model === 'string' ? saved.model : '',
       overrideTemp: optionalFloat(saved.overrideTemp, 0, 2),
       overrideMaxTokens: optionalInt(saved.overrideMaxTokens, 256, 32768),
-      stream: saved.stream === true,
+      stream: saved.stream !== false,
       prefill: saved.prefill !== false,
       contextFloors: settingNumber(saved.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: saved.includeWorldInfo === true,

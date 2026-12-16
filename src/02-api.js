@@ -290,12 +290,15 @@ function makeDPApi({ win }) {
   }
 
   function extractContent(data) {
-    return String(
-      data?.choices?.[0]?.message?.content ??
+    const msg = data?.choices?.[0]?.message;
+    const content = String(
+      msg?.content ??
       data?.choices?.[0]?.text ??
       data?.content ??
       ''
     ).trim();
+    if (content) return content;
+    return String(msg?.reasoning ?? msg?.reasoning_content ?? msg?.thinking ?? '').trim();
   }
 
   async function readSseContent(resp) {
@@ -307,6 +310,7 @@ function makeDPApi({ win }) {
     const decoder = new TextDecoder();
     let buf = '';
     let out = '';
+    let reasoningOut = '';
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -321,8 +325,12 @@ function makeDPApi({ win }) {
         try {
           const json = JSON.parse(payload);
           if (json?.error) throw new Error(json.error.message || '接口返回错误');
-          const delta = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
+          const choice = json?.choices?.[0];
+          const src = choice?.delta ?? choice?.message;
+          const delta = src?.content ?? choice?.text;
           if (typeof delta === 'string') out += delta;
+          const rDelta = src?.reasoning ?? src?.reasoning_content ?? src?.thinking;
+          if (typeof rDelta === 'string') reasoningOut += rDelta;
         } catch (err) {
           if (err && err.message && err.message !== 'Unexpected end of JSON input' && !/JSON/i.test(err.message)) {
             throw err;
@@ -330,7 +338,7 @@ function makeDPApi({ win }) {
         }
       }
     }
-    return out.trim();
+    return out.trim() || reasoningOut.trim();
   }
 
   /** 解析当前应使用的 ST-API 渠道配置（优先读取 ST-API「拓展」路由） */
@@ -376,10 +384,7 @@ function makeDPApi({ win }) {
       messages: outMessages,
       temperature: Number.isFinite(Number(channel.temperature)) ? Number(channel.temperature) : 1.0,
       max_tokens: Number.isFinite(Number(channel.maxTokens)) ? Number(channel.maxTokens) : 4096,
-      stream: Boolean(channel.stream),
-      tool_choice: 'none',
-      presence_penalty: 0,
-      frequency_penalty: 0,
+      stream: channel.stream !== false,
     };
 
     for (const p of channel.excludeParams || []) {
@@ -397,7 +402,8 @@ function makeDPApi({ win }) {
     const resp = await win.fetch(GENERATE_URL, fetchOpts);
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      throw new Error(`接口请求失败 ${resp.status}：${errText.slice(0, 240)}`);
+      const keyHint = resp.status === 401 && !channel.apiKey ? '（该 ST-API 渠道缺少明文密钥，请在 ST-API 中补填）' : '';
+      throw new Error(`接口请求失败 ${resp.status}${keyHint}：${errText.slice(0, 240)}`);
     }
 
     if (body.stream) {

@@ -87,7 +87,7 @@ const DP_DEFAULTS = Object.freeze({
   model: '',
   overrideTemp: null,
   overrideMaxTokens: null,
-  stream: false,
+  stream: true,
   prefill: true,
   contextFloors: 2,
   includeWorldInfo: false,

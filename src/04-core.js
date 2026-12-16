@@ -223,7 +223,7 @@ function makeDPCore({ win, doc, helper, api, prompts, onState = () => {}, onOpen
       model: typeof saved.model === 'string' ? saved.model : '',
       overrideTemp: optionalFloat(saved.overrideTemp, 0, 2),
       overrideMaxTokens: optionalInt(saved.overrideMaxTokens, 256, 32768),
-      stream: saved.stream === true,
+      stream: saved.stream !== false,
       prefill: saved.prefill !== false,
       contextFloors: settingNumber(saved.contextFloors, 0, 10, DP_DEFAULTS.contextFloors),
       includeWorldInfo: saved.includeWorldInfo === true,
